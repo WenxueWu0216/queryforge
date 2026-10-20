@@ -1,0 +1,4 @@
+/target
+*.parquet
+/data/tpch/
+.DS_Store

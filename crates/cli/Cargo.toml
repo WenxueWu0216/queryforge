@@ -1,0 +1,12 @@
+[package]
+name = "queryforge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "qf"
+path = "src/main.rs"
+
+[dependencies]
+queryforge-core.workspace = true

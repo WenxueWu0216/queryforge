@@ -1,0 +1,11 @@
+[package]
+name = "queryforge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arrow.workspace = true
+parquet.workspace = true
+sqlparser.workspace = true
+thiserror.workspace = true

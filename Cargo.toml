@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+arrow = { version = "60", default-features = false, features = ["csv", "prettyprint"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
+sqlparser = "0.63"
+thiserror = "2"
+queryforge-core = { path = "crates/core" }
+
+[profile.release]
+debug = true
