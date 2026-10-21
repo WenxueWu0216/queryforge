@@ -5,6 +5,7 @@ pub mod context;
 pub mod error;
 pub mod expr;
 pub mod logical_plan;
+pub mod optimizer;
 pub mod physical_expr;
 pub mod physical_plan;
 pub mod physical_planner;

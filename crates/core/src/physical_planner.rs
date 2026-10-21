@@ -6,6 +6,7 @@ use arrow::compute::SortOptions;
 
 use crate::catalog::{Catalog, TableSource};
 use crate::error::{QfError, Result};
+pub use crate::expr::{conjunction, refers_only_to};
 use crate::expr::{split_conjunction, Expr, Operator};
 use crate::logical_plan::{JoinType, LogicalPlan};
 use crate::physical_expr::{cast_if_needed, comparison_type, create_physical_expr, PhysicalExpr};
@@ -19,21 +20,6 @@ use crate::physical_plan::scan::{CsvExec, MemoryExec, ParquetExec};
 use crate::physical_plan::sort::{PhysicalSortExpr, SortExec, TopKExec};
 use crate::physical_plan::ExecutionPlan;
 use crate::schema::QfSchema;
-
-/// Combine predicates with AND.
-pub fn conjunction(exprs: impl IntoIterator<Item = Expr>) -> Option<Expr> {
-    exprs.into_iter().reduce(|a, b| Expr::BinaryExpr {
-        left: Box::new(a),
-        op: Operator::And,
-        right: Box::new(b),
-    })
-}
-
-/// True if `expr` references at least one column and all of them resolve in `schema`.
-pub fn refers_only_to(expr: &Expr, schema: &QfSchema) -> bool {
-    let cols = expr.columns();
-    !cols.is_empty() && cols.iter().all(|c| schema.index_of_column(c).is_ok())
-}
 
 /// Split a join condition into equi-join key pairs `(left_expr, right_expr)` and the rest.
 pub fn extract_equi_keys(
@@ -65,6 +51,20 @@ pub fn extract_equi_keys(
         residual.push(conjunct.clone());
     }
     (keys, residual)
+}
+
+/// Inputs for planning one hash join.
+struct HashJoinPlan<'p> {
+    left: &'p LogicalPlan,
+    right: &'p LogicalPlan,
+    l_plan: Arc<dyn ExecutionPlan>,
+    r_plan: Arc<dyn ExecutionPlan>,
+    keys: Vec<(Expr, Expr)>,
+    residual: Vec<Expr>,
+    join_type: HashJoinType,
+    null_aware: bool,
+    swap: bool,
+    schema: &'p QfSchema,
 }
 
 /// Turns logical plans into physical plans.
@@ -288,7 +288,6 @@ impl<'a> PhysicalPlanner<'a> {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (l_schema, r_schema) = (left.schema(), right.schema());
         let (keys, residual) = extract_equi_keys(on, l_schema, r_schema);
-        let combined = l_schema.join(r_schema)?;
         let l_plan = self.create_physical_plan(left)?;
         let r_plan = self.create_physical_plan(right)?;
 
@@ -296,31 +295,120 @@ impl<'a> PhysicalPlanner<'a> {
             return self.plan_nested_loop_join(l_plan, r_plan, left, right, join_type, on, schema);
         }
 
+        let hj_type = match join_type {
+            JoinType::Inner => HashJoinType::Inner,
+            JoinType::Left => HashJoinType::Left,
+            JoinType::Right => HashJoinType::Right,
+            JoinType::Full => HashJoinType::Full,
+            JoinType::LeftSemi => HashJoinType::LeftSemi,
+            JoinType::LeftAnti | JoinType::NullAwareLeftAnti => HashJoinType::LeftAnti,
+        };
+        let null_aware = join_type == JoinType::NullAwareLeftAnti;
+        if null_aware && keys.len() != 1 {
+            return Err(QfError::NotImplemented(
+                "NOT IN with more than one comparison".into(),
+            ));
+        }
+        // Semi/anti joins come from subqueries: build the hash table on the subquery
+        // (right) side and stream the outer side through it.
+        let swap = join_type.is_semi_or_anti();
+        self.hash_join(HashJoinPlan {
+            left,
+            right,
+            l_plan,
+            r_plan,
+            keys,
+            residual,
+            join_type: hj_type,
+            null_aware,
+            swap,
+            schema,
+        })
+    }
+
+    /// Build a HashJoinExec. With `swap`, the right input becomes the build side; the
+    /// output columns are restored to [left, right] order with a projection if needed.
+    fn hash_join(&self, p: HashJoinPlan<'_>) -> Result<Arc<dyn ExecutionPlan>> {
+        let (l_schema, r_schema) = (p.left.schema(), p.right.schema());
         let mut phys_keys = Vec::new();
-        for (lk, rk) in &keys {
+        for (lk, rk) in &p.keys {
             let (lt, rt) = (lk.data_type(l_schema)?, rk.data_type(r_schema)?);
             let target = comparison_type(&lt, &rt)?;
             let l = cast_if_needed(create_physical_expr(lk, l_schema)?, &lt, &target);
             let r = cast_if_needed(create_physical_expr(rk, r_schema)?, &rt, &target);
             phys_keys.push((l, r));
         }
-        let filter = conjunction(residual)
-            .map(|f| create_physical_expr(&f, &combined))
+        if !p.swap {
+            let combined = l_schema.join(r_schema)?;
+            let filter = conjunction(p.residual)
+                .map(|f| create_physical_expr(&f, &combined))
+                .transpose()?;
+            return Ok(Arc::new(HashJoinExec::new(
+                p.l_plan,
+                p.r_plan,
+                phys_keys,
+                filter,
+                p.join_type,
+                p.null_aware,
+                p.schema.to_arrow(),
+            )));
+        }
+        let swapped_schema = r_schema.join(l_schema)?;
+        let filter = conjunction(p.residual)
+            .map(|f| create_physical_expr(&f, &swapped_schema))
             .transpose()?;
-        let hj_type = match join_type {
-            JoinType::Inner => HashJoinType::Inner,
-            JoinType::Left => HashJoinType::Left,
-            JoinType::Right => HashJoinType::Right,
-            JoinType::Full => HashJoinType::Full,
+        let keys = phys_keys.into_iter().map(|(l, r)| (r, l)).collect();
+        let swapped_type = p.join_type.swap();
+        let (build_out, probe_out) = swapped_type.output_sides();
+        let out_schema = match (build_out, probe_out) {
+            (true, true) => {
+                let mut fields: Vec<_> = r_schema.fields().to_vec();
+                fields.extend(l_schema.fields().iter().cloned());
+                let nullable_r = matches!(p.join_type, HashJoinType::Left | HashJoinType::Full);
+                let nullable_l = matches!(p.join_type, HashJoinType::Right | HashJoinType::Full);
+                let fields = fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        let make_null = if i < r_schema.len() {
+                            nullable_r
+                        } else {
+                            nullable_l
+                        };
+                        if make_null {
+                            arrow::datatypes::Field::new(f.name(), f.data_type().clone(), true)
+                        } else {
+                            f.field.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                std::sync::Arc::new(arrow::datatypes::Schema::new(fields))
+            }
+            _ => p.schema.to_arrow(),
         };
-        Ok(Arc::new(HashJoinExec::new(
-            l_plan,
-            r_plan,
-            phys_keys,
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::new(
+            p.r_plan,
+            p.l_plan,
+            keys,
             filter,
-            hj_type,
-            false,
-            schema.to_arrow(),
+            swapped_type,
+            p.null_aware,
+            out_schema,
+        ));
+        if !(build_out && probe_out) {
+            return Ok(join);
+        }
+        // restore [left, right] column order
+        let (nl, nr) = (l_schema.len(), r_schema.len());
+        let exprs = (0..nl)
+            .map(|i| (nr + i, l_schema.field(i).name().to_string()))
+            .chain((0..nr).map(|i| (i, r_schema.field(i).name().to_string())))
+            .map(|(index, name)| PhysicalExpr::Column { index, name })
+            .collect();
+        Ok(Arc::new(ProjectionExec::new(
+            join,
+            exprs,
+            p.schema.to_arrow(),
         )))
     }
 
@@ -371,6 +459,9 @@ impl<'a> PhysicalPlanner<'a> {
             JoinType::Full => Err(QfError::NotImplemented(
                 "FULL JOIN without an equality condition".into(),
             )),
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::NullAwareLeftAnti => Err(
+                QfError::NotImplemented("semi/anti join without an equality condition".into()),
+            ),
         }
     }
 }

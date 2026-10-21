@@ -17,6 +17,7 @@ SQL ──parse──> AST ──bind──> LogicalPlan ──plan──> Execu
 | 1 | `Expr`, `LogicalPlan`, SQL binder with type checking | done |
 | 2 | Vectorized executor: CSV/Parquet/memory scan, filter, projection, limit | done |
 | 3 | Hash join (inner/outer/semi/anti), nested-loop join, hash aggregate, sort, top-k | done |
+| 4 | Rule optimizer: subquery decorrelation, constant folding, predicate & projection pushdown, EXPLAIN | done |
 
 ## Layout
 
@@ -28,7 +29,12 @@ crates/
       schema.rs           QfSchema: Arrow fields + table qualifiers
       expr.rs             logical expressions, type inference
       logical_plan.rs     logical operators
-      planner.rs          SQL AST -> LogicalPlan (binder)
+      planner.rs          SQL AST -> LogicalPlan (binder, incl. correlated subqueries)
+      optimizer/          rule-based rewrites of the logical plan
+        decorrelate.rs          EXISTS / IN / scalar subqueries -> semi/anti/left joins
+        constant_folding.rs     evaluate constant expressions, simplify boolean logic
+        predicate_pushdown.rs   filters into joins and scans, outer -> inner join
+        projection_pushdown.rs  read and carry only the columns that are used
       physical_expr.rs    expressions bound to column indices, evaluated with Arrow kernels
       physical_plan/      physical operators (pull-based iterators of RecordBatches)
         hash_join.rs        build/probe hash join, row-encoded keys, outer/semi/anti/null-aware
@@ -41,12 +47,30 @@ crates/
 data/sample/              small TPC-H-like CSV files (scripts/gen_sample_data.py)
 ```
 
+## Optimizer example
+
+```
+SELECT c_name FROM customer WHERE c_custkey IN (SELECT o_custkey FROM orders WHERE o_totalprice > 250000)
+
+== logical_plan ==                                == optimized_logical_plan ==
+Projection: customer.c_name                       Projection: customer.c_name
+  Filter: customer.c_custkey IN (<subquery>)        Join: type=LeftSemi, on=customer.c_custkey = __sq_1.o_custkey
+    Subquery:                                         TableScan: customer projection=[c_custkey, c_name]
+      Projection: orders.o_custkey                    SubqueryAlias: __sq_1
+        Filter: orders.o_totalprice > 250000            Projection: orders.o_custkey
+          TableScan: orders                               TableScan: orders projection=[o_custkey, o_totalprice]
+    TableScan: customer                                                     filters=[orders.o_totalprice > 250000]
+```
+
 ## Testing
 
 - Unit tests next to each operator (join types, NULL semantics, top-k across batches).
 - `tests/execution.rs`: end-to-end SQL tests with expected tables.
-- `tests/sqlite_oracle.rs`: differential tests — the same queries run on QueryForge and on SQLite
-  (via `rusqlite`) over `data/sample`, and the results are compared row by row.
+- Unit tests for every optimizer rule, comparing the plan before and after the rule.
+- `tests/sqlite_oracle.rs`: differential tests — the same queries (joins, aggregates, subqueries)
+  run on QueryForge and on SQLite (via `rusqlite`) over `data/sample`, and the results are
+  compared row by row. Queries without subqueries also run with the optimizer disabled, to
+  check that optimization never changes results.
 
 ## Build & run
 
@@ -58,6 +82,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 # run a query against data/sample (the default data directory)
 cargo run -q -p queryforge-cli -- "SELECT o_orderkey, o_totalprice FROM orders WHERE o_totalprice > 250000 LIMIT 5"
 
-# show logical + physical plans
-cargo run -q -p queryforge-cli -- --explain "SELECT o_orderkey FROM orders WHERE o_totalprice > 250000"
+# show logical, optimized and physical plans (EXPLAIN VERBOSE shows the plan after every rule)
+cargo run -q -p queryforge-cli -- "EXPLAIN SELECT o_orderkey FROM orders WHERE o_totalprice > 250000"
+cargo run -q -p queryforge-cli -- "EXPLAIN VERBOSE SELECT c_name FROM customer WHERE c_custkey IN (SELECT o_custkey FROM orders)"
 ```

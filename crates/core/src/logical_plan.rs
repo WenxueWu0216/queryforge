@@ -3,19 +3,35 @@
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 
 use crate::error::{QfError, Result};
 use crate::expr::Expr;
 use crate::schema::QfSchema;
 
-/// Join types produced by the SQL planner.
+/// Join types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinType {
     Inner,
     Left,
     Right,
     Full,
+    /// Left rows with at least one match; output has only the left columns (EXISTS / IN).
+    LeftSemi,
+    /// Left rows with no match; output has only the left columns (NOT EXISTS).
+    LeftAnti,
+    /// `NOT IN` semantics: like LeftAnti, but a NULL on either side makes the result unknown.
+    NullAwareLeftAnti,
+}
+
+impl JoinType {
+    /// Semi/anti joins output only the left side.
+    pub fn is_semi_or_anti(self) -> bool {
+        matches!(
+            self,
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::NullAwareLeftAnti
+        )
+    }
 }
 
 impl fmt::Display for JoinType {
@@ -25,6 +41,9 @@ impl fmt::Display for JoinType {
             JoinType::Left => "Left",
             JoinType::Right => "Right",
             JoinType::Full => "Full",
+            JoinType::LeftSemi => "LeftSemi",
+            JoinType::LeftAnti => "LeftAnti",
+            JoinType::NullAwareLeftAnti => "LeftAnti(null-aware)",
         };
         write!(f, "{s}")
     }
@@ -49,7 +68,8 @@ impl fmt::Display for SortExpr {
 /// Logical operators. Children are `Arc` so plans can share subtrees cheaply.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogicalPlan {
-    /// Read a base table. `projection` and `filters` are filled in by the optimizer (stage 4).
+    /// Read a base table. `projection` (columns to read) and `filters` (predicates pushed
+    /// into the scan) are filled in by the optimizer.
     TableScan {
         table_name: String,
         alias: Option<String>,
@@ -117,14 +137,36 @@ fn check_boolean(expr: &Expr, schema: &QfSchema, what: &str) -> Result<()> {
 impl LogicalPlan {
     /// Scan of a catalog table; columns are qualified by `alias` or the table name.
     pub fn scan(table_name: &str, alias: Option<&str>, source_schema: SchemaRef) -> Result<Self> {
+        Self::scan_with(table_name, alias, source_schema, None, vec![])
+    }
+
+    /// Scan that reads only `projection` (indices into `source_schema`) and carries pushed-down filters.
+    pub fn scan_with(
+        table_name: &str,
+        alias: Option<&str>,
+        source_schema: SchemaRef,
+        projection: Option<Vec<usize>>,
+        filters: Vec<Expr>,
+    ) -> Result<Self> {
         let qualifier = alias.unwrap_or(table_name);
-        let schema = QfSchema::from_arrow(qualifier, &source_schema)?;
+        let projected = match &projection {
+            Some(p) => Schema::new(
+                p.iter()
+                    .map(|i| source_schema.field(*i).as_ref().clone())
+                    .collect::<Vec<_>>(),
+            ),
+            None => source_schema.as_ref().clone(),
+        };
+        let schema = QfSchema::from_arrow(qualifier, &projected)?;
+        for f in &filters {
+            check_boolean(f, &schema, "scan filter")?;
+        }
         Ok(LogicalPlan::TableScan {
             table_name: table_name.to_string(),
             alias: alias.map(str::to_string),
             source_schema,
-            projection: None,
-            filters: vec![],
+            projection,
+            filters,
             schema: Arc::new(schema),
         })
     }
@@ -161,25 +203,32 @@ impl LogicalPlan {
         })
     }
 
-    /// Join; outer joins make the padded side nullable.
+    /// Join; outer joins make the padded side nullable, semi/anti joins output only the left side.
     pub fn join(
         left: LogicalPlan,
         right: LogicalPlan,
         join_type: JoinType,
         on: Option<Expr>,
     ) -> Result<Self> {
-        let mut l = left.schema().clone();
-        let mut r = right.schema().clone();
-        if matches!(join_type, JoinType::Left | JoinType::Full) {
-            r = r.into_nullable();
-        }
-        if matches!(join_type, JoinType::Right | JoinType::Full) {
-            l = l.into_nullable();
-        }
-        let schema = l.join(&r)?;
+        let combined = left.schema().join(right.schema())?;
         if let Some(on) = &on {
-            check_boolean(on, &schema, "join condition")?;
+            check_boolean(on, &combined, "join condition")?;
         }
+        let schema = match join_type {
+            JoinType::Inner => combined,
+            JoinType::Left => left
+                .schema()
+                .join(&right.schema().clone().into_nullable())?,
+            JoinType::Right => left.schema().clone().into_nullable().join(right.schema())?,
+            JoinType::Full => left
+                .schema()
+                .clone()
+                .into_nullable()
+                .join(&right.schema().clone().into_nullable())?,
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::NullAwareLeftAnti => {
+                left.schema().clone()
+            }
+        };
         Ok(LogicalPlan::Join {
             left: Arc::new(left),
             right: Arc::new(right),
@@ -256,6 +305,96 @@ impl LogicalPlan {
         }
     }
 
+    /// Expressions held directly by this node.
+    pub fn expressions(&self) -> Vec<&Expr> {
+        match self {
+            LogicalPlan::TableScan { filters, .. } => filters.iter().collect(),
+            LogicalPlan::Filter { predicate, .. } => vec![predicate],
+            LogicalPlan::Projection { exprs, .. } => exprs.iter().collect(),
+            LogicalPlan::Join { on, .. } => on.iter().collect(),
+            LogicalPlan::Aggregate {
+                group_expr,
+                aggr_expr,
+                ..
+            } => group_expr.iter().chain(aggr_expr.iter()).collect(),
+            LogicalPlan::Sort { exprs, .. } => exprs.iter().map(|s| &s.expr).collect(),
+            LogicalPlan::SubqueryAlias { .. } | LogicalPlan::Limit { .. } => vec![],
+        }
+    }
+
+    /// Rebuild this node on top of new children (same count and order as `inputs()`),
+    /// recomputing the output schema.
+    pub fn with_new_inputs(&self, mut inputs: Vec<LogicalPlan>) -> Result<LogicalPlan> {
+        let expected = self.inputs().len();
+        if inputs.len() != expected {
+            return Err(QfError::Internal(format!(
+                "expected {expected} inputs, got {}",
+                inputs.len()
+            )));
+        }
+        let mut next = || inputs.remove(0);
+        match self {
+            LogicalPlan::TableScan { .. } => Ok(self.clone()),
+            LogicalPlan::SubqueryAlias { alias, .. } => LogicalPlan::subquery_alias(next(), alias),
+            LogicalPlan::Filter { predicate, .. } => LogicalPlan::filter(next(), predicate.clone()),
+            LogicalPlan::Projection { exprs, .. } => LogicalPlan::projection(next(), exprs.clone()),
+            LogicalPlan::Join { join_type, on, .. } => {
+                let left = next();
+                let right = next();
+                LogicalPlan::join(left, right, *join_type, on.clone())
+            }
+            LogicalPlan::Aggregate {
+                group_expr,
+                aggr_expr,
+                ..
+            } => LogicalPlan::aggregate(next(), group_expr.clone(), aggr_expr.clone()),
+            LogicalPlan::Sort { exprs, .. } => LogicalPlan::sort(next(), exprs.clone()),
+            LogicalPlan::Limit { skip, fetch, .. } => Ok(LogicalPlan::limit(next(), *skip, *fetch)),
+        }
+    }
+
+    /// Bottom-up rewrite: rewrite the children, rebuild this node, then apply `f` to it.
+    pub fn transform_up(
+        &self,
+        f: &mut dyn FnMut(LogicalPlan) -> Result<LogicalPlan>,
+    ) -> Result<LogicalPlan> {
+        let children = self
+            .inputs()
+            .into_iter()
+            .map(|c| c.transform_up(f))
+            .collect::<Result<Vec<_>>>()?;
+        let rebuilt = if children.is_empty() {
+            self.clone()
+        } else {
+            self.with_new_inputs(children)?
+        };
+        f(rebuilt)
+    }
+
+    /// Visit every node (pre-order).
+    pub fn apply(&self, f: &mut dyn FnMut(&LogicalPlan)) {
+        f(self);
+        for child in self.inputs() {
+            child.apply(f);
+        }
+    }
+
+    /// True if any expression anywhere in this plan (including nested subqueries)
+    /// references an outer query's column.
+    pub fn has_outer_references(&self) -> bool {
+        let mut found = false;
+        self.apply(&mut |node| {
+            for e in node.expressions() {
+                if e.contains_outer_column()
+                    || e.subqueries().iter().any(|s| s.has_outer_references())
+                {
+                    found = true;
+                }
+            }
+        });
+        found
+    }
+
     /// One-line description of this node (without children).
     fn node_line(&self) -> String {
         match self {
@@ -310,7 +449,8 @@ impl LogicalPlan {
         }
     }
 
-    /// Indented tree, one node per line (the format EXPLAIN will print).
+    /// Indented tree, one node per line (the format EXPLAIN prints).
+    /// Subqueries inside expressions are printed under a `Subquery:` line.
     pub fn display_indent(&self) -> String {
         let mut lines = Vec::new();
         self.collect_lines(0, &mut lines);
@@ -319,6 +459,12 @@ impl LogicalPlan {
 
     fn collect_lines(&self, depth: usize, lines: &mut Vec<String>) {
         lines.push(format!("{}{}", "  ".repeat(depth), self.node_line()));
+        for e in self.expressions() {
+            for sub in e.subqueries() {
+                lines.push(format!("{}Subquery:", "  ".repeat(depth + 1)));
+                sub.collect_lines(depth + 2, lines);
+            }
+        }
         for child in self.inputs() {
             child.collect_lines(depth + 1, lines);
         }

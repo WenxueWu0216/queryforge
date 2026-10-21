@@ -119,10 +119,28 @@ fn sorted(mut rows: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
 }
 
 fn check(sql: &str, ordered: bool) {
-    let ctx = sample_context();
+    let mut ctx = sample_context();
     let conn = sqlite();
     let ours = engine_rows(&ctx.sql(sql).unwrap_or_else(|e| panic!("{sql}\n{e}")));
     let theirs = sqlite_rows(&conn, sql);
+    // Queries without subqueries can also run unoptimized: the optimizer must not change results.
+    if !sql.contains("(SELECT") {
+        ctx.set_optimizer_enabled(false);
+        let unoptimized = engine_rows(&ctx.sql(sql).unwrap());
+        let (a, b) = if ordered {
+            (ours.clone(), unoptimized)
+        } else {
+            (sorted(ours.clone()), sorted(unoptimized))
+        };
+        assert_eq!(a.len(), b.len(), "optimizer changed the row count of {sql}");
+        for (x, y) in a.iter().zip(&b) {
+            let same = x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.approx_eq(q));
+            assert!(
+                same,
+                "optimizer changed results of {sql}\noptimized:   {x:?}\nunoptimized: {y:?}"
+            );
+        }
+    }
     let (ours, theirs) = if ordered {
         (ours, theirs)
     } else {
@@ -173,6 +191,23 @@ const UNORDERED: &[&str] = &[
     "SELECT t.status, t.cnt FROM (SELECT o_orderstatus AS status, COUNT(*) AS cnt FROM orders GROUP BY o_orderstatus) AS t WHERE t.cnt > 10",
 ];
 
+const SUBQUERIES: &[&str] = &[
+    "SELECT o_orderkey FROM orders WHERE EXISTS (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey AND l_quantity > 45)",
+    "SELECT o_orderkey FROM orders WHERE NOT EXISTS (SELECT * FROM lineitem WHERE l_orderkey = o_orderkey)",
+    "SELECT c_custkey FROM customer WHERE NOT EXISTS (SELECT 1 FROM orders WHERE o_custkey = c_custkey AND o_orderstatus = 'F')",
+    "SELECT c_name FROM customer WHERE c_custkey IN (SELECT o_custkey FROM orders WHERE o_totalprice > 250000)",
+    "SELECT c_name FROM customer WHERE c_custkey NOT IN (SELECT o_custkey FROM orders WHERE o_orderpriority = '1-URGENT')",
+    "SELECT o_orderkey FROM orders WHERE o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 120)",
+    "SELECT o_orderkey, o_totalprice FROM orders WHERE o_totalprice > (SELECT AVG(o_totalprice) FROM orders)",
+    "SELECT l_orderkey, l_quantity FROM lineitem, orders WHERE l_orderkey = o_orderkey      AND l_quantity > (SELECT AVG(l2.l_quantity) FROM lineitem l2 WHERE l2.l_orderkey = o_orderkey)",
+    "SELECT c_custkey FROM customer WHERE c_acctbal > (SELECT MIN(o_totalprice) / 100 FROM orders WHERE o_custkey = c_custkey)",
+    "SELECT o_custkey, SUM(o_totalprice) FROM orders GROUP BY o_custkey HAVING SUM(o_totalprice) > (SELECT AVG(o_totalprice) * 3 FROM orders)",
+    // nested: IN subquery that contains a correlated scalar subquery
+    "SELECT c_name FROM customer WHERE c_custkey IN (SELECT o.o_custkey FROM orders o WHERE o.o_totalprice >      (SELECT AVG(o2.o_totalprice) FROM orders o2 WHERE o2.o_custkey = o.o_custkey))",
+    // EXISTS + NOT EXISTS together, as in TPC-H Q21
+    "SELECT l1.l_orderkey FROM lineitem l1 WHERE EXISTS (SELECT * FROM lineitem l2 WHERE l2.l_orderkey = l1.l_orderkey      AND l2.l_returnflag <> l1.l_returnflag) AND NOT EXISTS (SELECT * FROM lineitem l3 WHERE l3.l_orderkey = l1.l_orderkey      AND l3.l_shipdate > l1.l_shipdate AND l3.l_returnflag = 'R')",
+];
+
 const ORDERED: &[&str] = &[
     "SELECT o_orderkey, o_totalprice FROM orders ORDER BY o_totalprice DESC",
     "SELECT o_orderkey, o_totalprice FROM orders ORDER BY o_totalprice DESC LIMIT 5",
@@ -193,5 +228,12 @@ fn unordered_queries_match_sqlite() {
 fn ordered_queries_match_sqlite() {
     for sql in ORDERED {
         check(sql, true);
+    }
+}
+
+#[test]
+fn subqueries_match_sqlite() {
+    for sql in SUBQUERIES {
+        check(sql, false);
     }
 }

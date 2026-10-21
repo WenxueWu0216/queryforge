@@ -213,17 +213,21 @@ fn parquet_matches_csv() {
 }
 
 #[test]
-fn explain_shows_both_plans() {
+fn explain_shows_all_plans() {
     let ctx = sample_context();
     let text = ctx
         .explain("SELECT o_orderkey FROM orders WHERE o_totalprice > 1 LIMIT 2")
         .unwrap();
-    assert!(text.contains("== Logical Plan =="), "{text}");
+    assert!(text.contains("== logical_plan =="), "{text}");
+    assert!(text.contains("== optimized_logical_plan =="), "{text}");
     assert!(
-        text.contains("FilterExec: predicate=(o_totalprice@3 > 1)"),
+        text.contains("FilterExec: predicate=(o_totalprice@1 > 1.0)"),
         "{text}"
     );
-    assert!(text.contains("CsvExec"), "{text}");
+    assert!(
+        text.contains("projection=[o_orderkey, o_totalprice]"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -288,4 +292,36 @@ fn equi_join_uses_hash_join_and_theta_join_uses_nested_loop() {
         .explain("SELECT * FROM nation a JOIN nation b ON a.n_nationkey < b.n_nationkey")
         .unwrap();
     assert!(theta.contains("NestedLoopJoinExec"), "{theta}");
+}
+
+#[test]
+fn not_in_with_nulls_follows_sql_semantics() {
+    let ctx = people();
+    // ages: 31, NULL, 25, 40, 18, 52. The subquery contains a NULL, so NOT IN is never true.
+    assert_query(
+        &ctx,
+        "SELECT id FROM people WHERE id NOT IN (SELECT age FROM people)",
+        "++\n++",
+    );
+    // Without the NULL, ids 1..6 are all absent from {31, 25, 40, 18, 52}.
+    let out = run(
+        &ctx,
+        "SELECT id FROM people WHERE id NOT IN (SELECT age FROM people WHERE age IS NOT NULL)",
+    );
+    assert_eq!(out.lines().count(), 4 + 6, "{out}");
+    // A NULL on the outer side: bob's age is NULL, so bob is not returned.
+    assert_query(
+        &ctx,
+        "SELECT name FROM people WHERE age NOT IN (SELECT id FROM people) ORDER BY name",
+        "
++------+
+| name |
++------+
+| ann  |
+| cat  |
+| dan  |
+| eve  |
+|      |
++------+",
+    );
 }

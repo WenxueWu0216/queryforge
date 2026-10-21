@@ -11,6 +11,7 @@ use arrow::compute::cast;
 use arrow::datatypes::{DataType, Date32Type, Field, Float64Type, Int64Type};
 
 use crate::error::{QfError, Result};
+use crate::logical_plan::LogicalPlan;
 use crate::schema::{QfField, QfSchema};
 
 /// A constant value.
@@ -275,6 +276,25 @@ pub enum Expr {
         args: Vec<Expr>,
         distinct: bool,
     },
+    /// A column of an enclosing query, referenced from inside a subquery (correlation).
+    OuterColumn {
+        column: Column,
+        data_type: DataType,
+        nullable: bool,
+    },
+    /// `[NOT] EXISTS (subquery)`.
+    Exists {
+        subquery: Arc<LogicalPlan>,
+        negated: bool,
+    },
+    /// `expr [NOT] IN (subquery)`; the subquery returns one column.
+    InSubquery {
+        expr: Box<Expr>,
+        subquery: Arc<LogicalPlan>,
+        negated: bool,
+    },
+    /// `(subquery)` used as a value; returns one column and at most one row.
+    ScalarSubquery(Arc<LogicalPlan>),
 }
 
 /// Split `a AND b AND c` into `[a, b, c]`.
@@ -292,6 +312,21 @@ pub fn split_conjunction(expr: &Expr) -> Vec<&Expr> {
         Expr::Alias(inner, _) => split_conjunction(inner),
         other => vec![other],
     }
+}
+
+/// Combine predicates with AND (`None` for an empty list).
+pub fn conjunction(exprs: impl IntoIterator<Item = Expr>) -> Option<Expr> {
+    exprs.into_iter().reduce(|a, b| Expr::BinaryExpr {
+        left: Box::new(a),
+        op: Operator::And,
+        right: Box::new(b),
+    })
+}
+
+/// True if `expr` references at least one column and all of them resolve in `schema`.
+pub fn refers_only_to(expr: &Expr, schema: &QfSchema) -> bool {
+    let cols = expr.columns();
+    !cols.is_empty() && cols.iter().all(|c| schema.index_of_column(c).is_ok())
 }
 
 /// Column reference by (optional) qualifier and name.
@@ -339,7 +374,12 @@ impl Expr {
     /// Direct sub-expressions, left to right.
     pub fn children(&self) -> Vec<&Expr> {
         match self {
-            Expr::Column(_) | Expr::Literal(_) => vec![],
+            Expr::Column(_)
+            | Expr::Literal(_)
+            | Expr::OuterColumn { .. }
+            | Expr::Exists { .. }
+            | Expr::ScalarSubquery(_) => vec![],
+            Expr::InSubquery { expr, .. } => vec![expr.as_ref()],
             Expr::Alias(e, _)
             | Expr::Not(e)
             | Expr::Negative(e)
@@ -365,7 +405,18 @@ impl Expr {
         let mut it = children.into_iter();
         let mut next = || Box::new(it.next().expect("child count mismatch"));
         match self {
-            Expr::Column(_) | Expr::Literal(_) => self.clone(),
+            Expr::Column(_)
+            | Expr::Literal(_)
+            | Expr::OuterColumn { .. }
+            | Expr::Exists { .. }
+            | Expr::ScalarSubquery(_) => self.clone(),
+            Expr::InSubquery {
+                subquery, negated, ..
+            } => Expr::InSubquery {
+                expr: next(),
+                subquery: subquery.clone(),
+                negated: *negated,
+            },
             Expr::Alias(_, name) => Expr::Alias(next(), name.clone()),
             Expr::Not(_) => Expr::Not(next()),
             Expr::Negative(_) => Expr::Negative(next()),
@@ -428,6 +479,61 @@ impl Expr {
             .map(|c| c.transform_down(f))
             .collect();
         self.with_new_children(children)
+    }
+
+    /// Bottom-up rewrite: children first, then `f` on the rebuilt node.
+    pub fn transform_up<F: FnMut(Expr) -> Expr>(&self, f: &mut F) -> Expr {
+        let children = self
+            .children()
+            .into_iter()
+            .map(|c| c.transform_up(f))
+            .collect();
+        f(self.with_new_children(children))
+    }
+
+    /// True if any sub-expression satisfies `pred`.
+    pub fn exists(&self, mut pred: impl FnMut(&Expr) -> bool) -> bool {
+        let mut found = false;
+        self.apply(&mut |e| {
+            if !found && pred(e) {
+                found = true;
+            }
+            !found
+        });
+        found
+    }
+
+    /// True if this expression contains a subquery.
+    pub fn contains_subquery(&self) -> bool {
+        self.exists(|e| {
+            matches!(
+                e,
+                Expr::Exists { .. } | Expr::InSubquery { .. } | Expr::ScalarSubquery(_)
+            )
+        })
+    }
+
+    /// True if this expression references a column of an outer query.
+    pub fn contains_outer_column(&self) -> bool {
+        self.exists(|e| matches!(e, Expr::OuterColumn { .. }))
+    }
+
+    /// Subquery plans referenced directly by this expression.
+    pub fn subqueries(&self) -> Vec<&LogicalPlan> {
+        fn walk<'a>(e: &'a Expr, out: &mut Vec<&'a LogicalPlan>) {
+            match e {
+                Expr::Exists { subquery, .. }
+                | Expr::InSubquery { subquery, .. }
+                | Expr::ScalarSubquery(subquery) => out.push(subquery.as_ref()),
+                _ => {}
+            }
+            for c in e.children() {
+                walk(c, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &mut out);
+        out
     }
 
     /// True if any sub-expression is an aggregate function.
@@ -524,6 +630,17 @@ impl Expr {
                 };
                 aggregate_type(*func, &input, self)
             }
+            Expr::OuterColumn { data_type, .. } => Ok(data_type.clone()),
+            Expr::Exists { .. } => Ok(DataType::Boolean),
+            Expr::InSubquery { expr, subquery, .. } => {
+                let t = expr.data_type(schema)?;
+                let s = subquery.schema().field(0).data_type().clone();
+                if !comparable(&t, &s) {
+                    return Err(type_err(format!("cannot compare {t} with {s}: {self}")));
+                }
+                Ok(DataType::Boolean)
+            }
+            Expr::ScalarSubquery(subquery) => Ok(subquery.schema().field(0).data_type().clone()),
         }
     }
 
@@ -538,6 +655,12 @@ impl Expr {
                 ..
             } => Ok(false),
             Expr::AggregateFunction { .. } => Ok(true),
+            Expr::OuterColumn { nullable, .. } => Ok(*nullable),
+            Expr::Exists { .. } => Ok(false),
+            Expr::ScalarSubquery(_) => Ok(true),
+            Expr::InSubquery { expr, subquery, .. } => {
+                Ok(expr.nullable(schema)? || subquery.schema().field(0).is_nullable())
+            }
             other => {
                 for child in other.children() {
                     if child.nullable(schema)? {
@@ -626,7 +749,9 @@ fn paren(e: &Expr) -> String {
         | Expr::Literal(_)
         | Expr::Cast { .. }
         | Expr::AggregateFunction { .. }
-        | Expr::Negative(_) => e.to_string(),
+        | Expr::Negative(_)
+        | Expr::OuterColumn { .. }
+        | Expr::ScalarSubquery(_) => e.to_string(),
         compound => format!("({compound})"),
     }
 }
@@ -684,6 +809,12 @@ impl fmt::Display for Expr {
                 let d = if *distinct { "DISTINCT " } else { "" };
                 write!(f, "{func}({d}{})", items.join(", "))
             }
+            Expr::OuterColumn { column, .. } => write!(f, "outer_ref({column})"),
+            Expr::Exists { negated, .. } => write!(f, "{}EXISTS (<subquery>)", not_kw(*negated)),
+            Expr::InSubquery { expr, negated, .. } => {
+                write!(f, "{expr} {}IN (<subquery>)", not_kw(*negated))
+            }
+            Expr::ScalarSubquery(_) => write!(f, "(<subquery>)"),
         }
     }
 }

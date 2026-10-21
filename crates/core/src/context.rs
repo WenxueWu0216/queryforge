@@ -1,22 +1,29 @@
-//! SessionContext: the user-facing entry point (register tables, run SQL).
+//! SessionContext: the user-facing entry point (register tables, run SQL, EXPLAIN).
 
 use std::path::Path;
-
-use arrow::datatypes::SchemaRef;
-use arrow::record_batch::RecordBatch;
 use std::sync::Arc;
+
+use arrow::array::StringArray;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::record_batch::RecordBatch;
+use sqlparser::ast::Statement;
 
 use crate::catalog::MemoryCatalog;
 use crate::error::Result;
 use crate::logical_plan::LogicalPlan;
+use crate::optimizer::Optimizer;
 use crate::physical_plan::{collect, display_plan, ExecutionPlan};
 use crate::physical_planner::PhysicalPlanner;
 use crate::planner::SqlToRel;
+use crate::sql::parse_sql;
 
 /// Holds the catalog and runs queries against it.
 #[derive(Debug, Default)]
 pub struct SessionContext {
     catalog: MemoryCatalog,
+    optimizer: Optimizer,
+    /// When false, logical plans are executed exactly as the binder produced them.
+    disable_optimizer: bool,
 }
 
 impl SessionContext {
@@ -26,7 +33,15 @@ impl SessionContext {
 
     /// Context over an existing catalog.
     pub fn with_catalog(catalog: MemoryCatalog) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            ..Self::default()
+        }
+    }
+
+    /// Turn the logical optimizer on or off (useful for comparing plans and results).
+    pub fn set_optimizer_enabled(&mut self, enabled: bool) {
+        self.disable_optimizer = !enabled;
     }
 
     pub fn catalog(&self) -> &MemoryCatalog {
@@ -59,9 +74,18 @@ impl SessionContext {
         self.catalog.register_parquet(name, path)
     }
 
-    /// SQL -> logical plan.
+    /// SQL -> logical plan (unoptimized).
     pub fn create_logical_plan(&self, sql: &str) -> Result<LogicalPlan> {
         SqlToRel::new(&self.catalog).sql_to_plan(sql)
+    }
+
+    /// Apply the optimizer rules (unless disabled).
+    pub fn optimize(&self, plan: &LogicalPlan) -> Result<LogicalPlan> {
+        if self.disable_optimizer {
+            Ok(plan.clone())
+        } else {
+            self.optimizer.optimize(plan)
+        }
     }
 
     /// Logical plan -> physical plan.
@@ -69,20 +93,74 @@ impl SessionContext {
         PhysicalPlanner::new(&self.catalog).create_physical_plan(plan)
     }
 
-    /// Plan and run a query, returning all result batches.
+    /// Plan, optimize and run a query, returning all result batches.
+    /// `EXPLAIN [VERBOSE] <query>` returns the plans as a two-column table.
     pub fn sql(&self, sql: &str) -> Result<Vec<RecordBatch>> {
-        let logical = self.create_logical_plan(sql)?;
+        if let Statement::Explain {
+            statement, verbose, ..
+        } = parse_sql(sql)?
+        {
+            let rows = self.explain_statement(*statement, verbose)?;
+            return explain_batch(rows);
+        }
+        let logical = self.optimize(&self.create_logical_plan(sql)?)?;
         let physical = self.create_physical_plan(&logical)?;
         collect(physical.as_ref())
     }
 
-    /// Text of the logical and physical plans for a query.
-    pub fn explain(&self, sql: &str) -> Result<String> {
-        let logical = self.create_logical_plan(sql)?;
-        let physical = self.create_physical_plan(&logical)?;
-        Ok(format!(
-            "== Logical Plan ==\n{logical}\n\n== Physical Plan ==\n{}",
-            display_plan(physical.as_ref())
-        ))
+    fn explain_statement(
+        &self,
+        statement: Statement,
+        verbose: bool,
+    ) -> Result<Vec<(String, String)>> {
+        let logical = SqlToRel::new(&self.catalog).statement_to_plan(statement)?;
+        let mut rows = vec![("logical_plan".to_string(), logical.to_string())];
+        let optimized = if self.disable_optimizer {
+            logical
+        } else if verbose {
+            let trace = self.optimizer.optimize_with_trace(&logical)?;
+            for (rule, plan) in &trace {
+                rows.push((format!("logical_plan after {rule}"), plan.to_string()));
+            }
+            trace.last().map(|(_, p)| p.clone()).unwrap_or(logical)
+        } else {
+            self.optimizer.optimize(&logical)?
+        };
+        rows.push(("optimized_logical_plan".to_string(), optimized.to_string()));
+        let physical = self.create_physical_plan(&optimized)?;
+        rows.push(("physical_plan".to_string(), display_plan(physical.as_ref())));
+        Ok(rows)
     }
+
+    /// Human-readable EXPLAIN text for a query (or for an `EXPLAIN ...` statement).
+    pub fn explain(&self, sql: &str) -> Result<String> {
+        let (statement, verbose) = match parse_sql(sql)? {
+            Statement::Explain {
+                statement, verbose, ..
+            } => (*statement, verbose),
+            other => (other, false),
+        };
+        let rows = self.explain_statement(statement, verbose)?;
+        Ok(rows
+            .into_iter()
+            .map(|(kind, plan)| format!("== {kind} ==\n{plan}"))
+            .collect::<Vec<_>>()
+            .join("\n\n"))
+    }
+}
+
+fn explain_batch(rows: Vec<(String, String)>) -> Result<Vec<RecordBatch>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("plan_type", DataType::Utf8, false),
+        Field::new("plan", DataType::Utf8, false),
+    ]));
+    let (kinds, plans): (Vec<String>, Vec<String>) = rows.into_iter().unzip();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(kinds)),
+            Arc::new(StringArray::from(plans)),
+        ],
+    )?;
+    Ok(vec![batch])
 }

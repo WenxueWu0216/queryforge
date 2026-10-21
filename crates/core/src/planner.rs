@@ -1,5 +1,8 @@
 //! SQL planner (binder): turns a sqlparser AST into a type-checked LogicalPlan.
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use arrow::compute::kernels::cast_utils::Parser;
 use arrow::datatypes::{DataType, Date32Type};
 use sqlparser::ast::{
@@ -20,6 +23,8 @@ use crate::sql::parse_sql;
 /// Converts SQL into logical plans, resolving names against a catalog.
 pub struct SqlToRel<'a> {
     catalog: &'a dyn Catalog,
+    /// Schemas of enclosing queries, innermost last; used to resolve correlated columns.
+    outer_scopes: RefCell<Vec<QfSchema>>,
 }
 
 /// Where an ORDER BY key comes from.
@@ -39,7 +44,63 @@ struct AggContext {
 impl<'a> SqlToRel<'a> {
     /// Create a planner that looks tables up in `catalog`.
     pub fn new(catalog: &'a dyn Catalog) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            outer_scopes: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Plan a subquery that may reference columns of `scope` (the enclosing query).
+    fn plan_subquery(&self, query: Query, scope: &QfSchema) -> Result<LogicalPlan> {
+        self.outer_scopes.borrow_mut().push(scope.clone());
+        let result = self.query_to_plan(query);
+        self.outer_scopes.borrow_mut().pop();
+        result
+    }
+
+    /// Plan a subquery used as a value or in IN: it must produce exactly one column.
+    fn plan_single_column_subquery(
+        &self,
+        query: Query,
+        scope: &QfSchema,
+    ) -> Result<Arc<LogicalPlan>> {
+        let plan = self.plan_subquery(query, scope)?;
+        if plan.schema().len() != 1 {
+            return Err(plan_err(format!(
+                "subquery must return exactly one column, got {}",
+                plan.schema().len()
+            )));
+        }
+        Ok(Arc::new(plan))
+    }
+
+    /// Look up a column in the current scope; if it is not there, try enclosing queries.
+    fn resolve_column(
+        &self,
+        schema: &QfSchema,
+        relation: Option<String>,
+        name: String,
+    ) -> Result<Expr> {
+        let col = Column { relation, name };
+        match schema.index_of_column(&col) {
+            Ok(index) => Ok(Expr::Column(schema.field(index).column())),
+            Err(err) => {
+                if err.to_string().contains("ambiguous") {
+                    return Err(err);
+                }
+                for outer in self.outer_scopes.borrow().iter().rev() {
+                    if let Ok(i) = outer.index_of_column(&col) {
+                        let field = outer.field(i);
+                        return Ok(Expr::OuterColumn {
+                            column: field.column(),
+                            data_type: field.data_type().clone(),
+                            nullable: field.is_nullable(),
+                        });
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Parse and plan one SQL statement.
@@ -369,9 +430,9 @@ impl<'a> SqlToRel<'a> {
     /// Convert a SQL expression, resolving column names against `schema`.
     fn sql_to_expr(&self, e: SqlExpr, schema: &QfSchema) -> Result<Expr> {
         match e {
-            SqlExpr::Identifier(id) => resolve_column(schema, None, normalize_ident(&id)),
+            SqlExpr::Identifier(id) => self.resolve_column(schema, None, normalize_ident(&id)),
             SqlExpr::CompoundIdentifier(ids) => match ids.as_slice() {
-                [table, column] => resolve_column(
+                [table, column] => self.resolve_column(
                     schema,
                     Some(normalize_ident(table)),
                     normalize_ident(column),
@@ -456,9 +517,28 @@ impl<'a> SqlToRel<'a> {
                 })
             }
             SqlExpr::Function(f) => self.function_to_expr(f, schema),
-            SqlExpr::Subquery(_) | SqlExpr::Exists { .. } | SqlExpr::InSubquery { .. } => {
-                Err(not_impl("subqueries in expressions (planned for stage 4)"))
+            SqlExpr::Exists { subquery, negated } => Ok(Expr::Exists {
+                subquery: Arc::new(self.plan_subquery(*subquery, schema)?),
+                negated,
+            }),
+            SqlExpr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => {
+                let expr = self.sql_to_expr(*expr, schema)?;
+                let subquery = self.plan_single_column_subquery(*subquery, schema)?;
+                let e = Expr::InSubquery {
+                    expr: Box::new(expr),
+                    subquery,
+                    negated,
+                };
+                e.data_type(schema)?;
+                Ok(e)
             }
+            SqlExpr::Subquery(query) => Ok(Expr::ScalarSubquery(
+                self.plan_single_column_subquery(*query, schema)?,
+            )),
             other => Err(not_impl(format!("expression: {other}"))),
         }
     }
@@ -536,13 +616,6 @@ fn rewrite_for_aggregate(expr: &Expr, ctx: &AggContext) -> Result<Expr> {
         }
     }
     Ok(rewritten)
-}
-
-/// Look up a column and return it fully qualified.
-fn resolve_column(schema: &QfSchema, relation: Option<String>, name: String) -> Result<Expr> {
-    let col = Column { relation, name };
-    let index = schema.index_of_column(&col)?;
-    Ok(Expr::Column(schema.field(index).column()))
 }
 
 fn plan_limit(plan: LogicalPlan, clause: Option<LimitClause>) -> Result<LogicalPlan> {

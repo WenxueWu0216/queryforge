@@ -99,14 +99,24 @@ pub(crate) fn comparison_type(l: &DataType, r: &DataType) -> Result<DataType> {
 
 pub(crate) fn cast_if_needed(expr: PhysicalExpr, from: &DataType, to: &DataType) -> PhysicalExpr {
     if from == to {
-        expr
-    } else if let PhysicalExpr::Literal(v, _) = expr {
-        PhysicalExpr::Literal(v, to.clone())
-    } else {
-        PhysicalExpr::Cast {
-            expr: Box::new(expr),
-            to: to.clone(),
+        return expr;
+    }
+    // Cast literals once, at planning time.
+    if let PhysicalExpr::Literal(v, _) = &expr {
+        if v.is_null() {
+            return PhysicalExpr::Literal(ScalarValue::Null, to.clone());
         }
+        if let Ok(array) = v.to_array_of_type(1, to) {
+            if let Ok(converted) = ScalarValue::try_from_array(&array, 0) {
+                if !converted.is_null() {
+                    return PhysicalExpr::Literal(converted, to.clone());
+                }
+            }
+        }
+    }
+    PhysicalExpr::Cast {
+        expr: Box::new(expr),
+        to: to.clone(),
     }
 }
 
@@ -216,6 +226,14 @@ pub fn create_physical_expr(expr: &Expr, schema: &QfSchema) -> Result<PhysicalEx
         Expr::Cast { expr: e, data_type } => {
             let from = e.data_type(schema)?;
             cast_if_needed(create_physical_expr(e, schema)?, &from, data_type)
+        }
+        Expr::OuterColumn { .. }
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. }
+        | Expr::ScalarSubquery(_) => {
+            return Err(QfError::NotImplemented(format!(
+                "subquery expression in this position (could not decorrelate): {expr}"
+            )))
         }
         Expr::AggregateFunction { .. } => {
             return Err(QfError::Internal(format!(

@@ -14,14 +14,17 @@ usage: qf [OPTIONS] \"<SQL>\"
 
 options:
   --data <DIR>   register every .csv/.parquet file in DIR as a table (default: data/sample)
-  --explain      print the logical and physical plans instead of running the query
-  --logical      print only the logical plan
+  --explain      print the logical, optimized and physical plans instead of running
+                 the query (also: prefix the query with EXPLAIN or EXPLAIN VERBOSE)
+  --no-optimize  run the plan exactly as the binder produced it
+  --logical      print only the (unoptimized) logical plan
   --ast          print the parsed SQL syntax tree";
 
 #[derive(Default)]
 struct Args {
     data: Option<PathBuf>,
     explain: bool,
+    no_optimize: bool,
     logical: bool,
     ast: bool,
     sql: String,
@@ -35,6 +38,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         match arg.as_str() {
             "--data" => args.data = Some(it.next().ok_or("--data needs a directory")?.into()),
             "--explain" => args.explain = true,
+            "--no-optimize" => args.no_optimize = true,
             "--logical" => args.logical = true,
             "--ast" => args.ast = true,
             "-h" | "--help" => return Err(String::new()),
@@ -70,13 +74,19 @@ fn run(args: Args) -> Result<()> {
         println!("{:#?}", parse_sql(&args.sql)?);
         return Ok(());
     }
-    let ctx = build_context(args.data)?;
-    if args.logical {
-        println!("{}", ctx.create_logical_plan(&args.sql)?);
+    let mut ctx = build_context(args.data)?;
+    ctx.set_optimizer_enabled(!args.no_optimize);
+    let is_explain = args
+        .sql
+        .trim_start()
+        .to_ascii_uppercase()
+        .starts_with("EXPLAIN");
+    if args.explain || is_explain {
+        println!("{}", ctx.explain(&args.sql)?);
         return Ok(());
     }
-    if args.explain {
-        println!("{}", ctx.explain(&args.sql)?);
+    if args.logical {
+        println!("{}", ctx.create_logical_plan(&args.sql)?);
         return Ok(());
     }
     let start = Instant::now();
