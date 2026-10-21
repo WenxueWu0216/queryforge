@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::csv::reader::Format;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -11,6 +11,7 @@ use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::error::{QfError, Result};
+use crate::statistics::{compute_statistics, TableStatistics};
 
 /// Where a table's rows live.
 #[derive(Debug, Clone)]
@@ -33,6 +34,8 @@ pub struct TableEntry {
     pub name: String,
     pub schema: SchemaRef,
     pub source: TableSource,
+    /// Computed on first use (one full scan) and cached.
+    pub statistics: OnceLock<Arc<TableStatistics>>,
 }
 
 /// Anything that can look up tables by name.
@@ -43,6 +46,17 @@ pub trait Catalog: Send + Sync {
     /// Arrow schema of `name`.
     fn table_schema(&self, name: &str) -> Result<SchemaRef> {
         Ok(self.table(name)?.schema.clone())
+    }
+
+    /// Statistics of `name`, computed by scanning the table the first time they are needed.
+    fn statistics(&self, name: &str) -> Result<Arc<TableStatistics>> {
+        let entry = self.table(name)?;
+        if let Some(stats) = entry.statistics.get() {
+            return Ok(stats.clone());
+        }
+        let stats = Arc::new(compute_statistics(&entry)?);
+        let _ = entry.statistics.set(stats.clone());
+        Ok(stats)
     }
 }
 
@@ -97,6 +111,7 @@ impl MemoryCatalog {
             name: name.to_string(),
             schema,
             source: TableSource::Memory(batches),
+            statistics: OnceLock::new(),
         });
         Ok(())
     }
@@ -127,6 +142,7 @@ impl MemoryCatalog {
                 has_header,
                 delimiter: b',',
             },
+            statistics: OnceLock::new(),
         });
         Ok(())
     }
@@ -140,6 +156,7 @@ impl MemoryCatalog {
             name: name.to_string(),
             schema,
             source: TableSource::Parquet { path },
+            statistics: OnceLock::new(),
         });
         Ok(())
     }
@@ -164,6 +181,18 @@ impl MemoryCatalog {
             names.push(name);
         }
         Ok(names)
+    }
+
+    /// Use the given statistics for `name` instead of computing them (e.g. statistics
+    /// loaded from a file, or synthetic statistics in tests).
+    pub fn set_statistics(&mut self, name: &str, stats: TableStatistics) -> Result<()> {
+        let entry = self.table(name)?;
+        let updated = TableEntry {
+            statistics: OnceLock::from(Arc::new(stats)),
+            ..entry.as_ref().clone()
+        };
+        self.tables.insert(updated.name.clone(), Arc::new(updated));
+        Ok(())
     }
 
     /// Names of all registered tables, sorted.

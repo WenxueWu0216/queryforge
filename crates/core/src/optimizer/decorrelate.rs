@@ -13,7 +13,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use super::OptimizerRule;
+use super::{OptimizerContext, OptimizerRule};
 use crate::error::{QfError, Result};
 use crate::expr::{binary, conjunction, split_conjunction, AggregateFunc, Column, Expr, Operator};
 use crate::logical_plan::{JoinType, LogicalPlan};
@@ -27,7 +27,7 @@ impl OptimizerRule for DecorrelateSubqueries {
         "decorrelate_subqueries"
     }
 
-    fn rewrite(&self, plan: &LogicalPlan) -> Result<LogicalPlan> {
+    fn rewrite(&self, plan: &LogicalPlan, _ctx: &OptimizerContext<'_>) -> Result<LogicalPlan> {
         let counter = Cell::new(0);
         decorrelate_plan(plan, &counter)
     }
@@ -386,7 +386,10 @@ Projection: orders.o_orderkey
         );
         // both sides non-nullable -> plain anti join (no NULL special case needed)
         let p = DecorrelateSubqueries
-            .rewrite(&plan("SELECT o_orderkey FROM orders WHERE o_custkey NOT IN (SELECT c_custkey FROM customer)"))
+            .rewrite(
+                &plan("SELECT o_orderkey FROM orders WHERE o_custkey NOT IN (SELECT c_custkey FROM customer)"),
+                &OptimizerContext::default(),
+            )
             .unwrap();
         assert!(p.to_string().contains("type=LeftAnti, on="), "{p}");
     }
@@ -435,7 +438,9 @@ Projection: orders.o_custkey, sum(orders.o_totalprice) AS s
         let p = plan(
             "SELECT c_custkey FROM customer WHERE 0 = (SELECT COUNT(*) FROM orders WHERE o_custkey = c_custkey)",
         );
-        let err = DecorrelateSubqueries.rewrite(&p).unwrap_err();
+        let err = DecorrelateSubqueries
+            .rewrite(&p, &OptimizerContext::default())
+            .unwrap_err();
         assert!(err.to_string().contains("COUNT"), "{err}");
     }
 }

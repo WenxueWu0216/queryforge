@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use super::OptimizerRule;
+use super::{OptimizerContext, OptimizerRule};
 use crate::error::Result;
 use crate::expr::{Column, Expr};
 use crate::logical_plan::LogicalPlan;
@@ -17,7 +17,7 @@ impl OptimizerRule for ProjectionPushdown {
         "projection_pushdown"
     }
 
-    fn rewrite(&self, plan: &LogicalPlan) -> Result<LogicalPlan> {
+    fn rewrite(&self, plan: &LogicalPlan, _ctx: &OptimizerContext<'_>) -> Result<LogicalPlan> {
         let all: HashSet<Column> = plan.schema().fields().iter().map(|f| f.column()).collect();
         prune(plan, &all)
     }
@@ -48,7 +48,17 @@ fn prune(plan: &LogicalPlan, required: &HashSet<Column>) -> Result<LogicalPlan> 
             }
             let mut child_req = HashSet::new();
             add_columns(&mut child_req, &keep);
-            LogicalPlan::projection(prune(input, &child_req)?, keep)
+            let child = prune(input, &child_req)?;
+            // a projection that just passes its input through unchanged can be dropped
+            let identity = keep.len() == child.schema().len()
+                && keep
+                    .iter()
+                    .zip(child.schema().fields())
+                    .all(|(e, f)| *e == Expr::Column(f.column()));
+            if identity {
+                return Ok(child);
+            }
+            LogicalPlan::projection(child, keep)
         }
         LogicalPlan::Filter { input, predicate } => {
             let mut req = required.clone();
@@ -165,6 +175,18 @@ mod tests {
     use crate::optimizer::test_util::assert_rule;
 
     #[test]
+    fn identity_projections_are_removed() {
+        // the SELECT list is exactly the aggregate's output, so its projection is redundant
+        assert_rule(
+            &ProjectionPushdown,
+            "SELECT COUNT(*) FROM lineitem",
+            "
+Aggregate: groupBy=[], aggr=[count(*)]
+  TableScan: lineitem projection=[l_orderkey]",
+        );
+    }
+
+    #[test]
     fn scan_reads_only_used_columns() {
         assert_rule(
             &ProjectionPushdown,
@@ -183,11 +205,10 @@ Projection: orders.o_orderkey
             "SELECT c.c_name, SUM(o.o_totalprice) FROM customer c JOIN orders o \
              ON c.c_custkey = o.o_custkey GROUP BY c.c_name",
             "
-Projection: c.c_name, sum(o.o_totalprice)
-  Aggregate: groupBy=[c.c_name], aggr=[sum(o.o_totalprice)]
-    Join: type=Inner, on=c.c_custkey = o.o_custkey
-      TableScan: customer AS c projection=[c_custkey, c_name]
-      TableScan: orders AS o projection=[o_custkey, o_totalprice]",
+Aggregate: groupBy=[c.c_name], aggr=[sum(o.o_totalprice)]
+  Join: type=Inner, on=c.c_custkey = o.o_custkey
+    TableScan: customer AS c projection=[c_custkey, c_name]
+    TableScan: orders AS o projection=[o_custkey, o_totalprice]",
         );
     }
 
@@ -198,11 +219,10 @@ Projection: c.c_name, sum(o.o_totalprice)
             "SELECT t.k FROM (SELECT o_custkey AS k, SUM(o_totalprice) AS s, MAX(o_orderdate) AS d \
              FROM orders GROUP BY o_custkey) AS t",
             "
-Projection: t.k
-  SubqueryAlias: t
-    Projection: orders.o_custkey AS k
-      Aggregate: groupBy=[orders.o_custkey], aggr=[]
-        TableScan: orders projection=[o_custkey]",
+SubqueryAlias: t
+  Projection: orders.o_custkey AS k
+    Aggregate: groupBy=[orders.o_custkey], aggr=[]
+      TableScan: orders projection=[o_custkey]",
         );
     }
 
@@ -212,9 +232,8 @@ Projection: t.k
             &ProjectionPushdown,
             "SELECT COUNT(*) FROM lineitem",
             "
-Projection: count(*)
-  Aggregate: groupBy=[], aggr=[count(*)]
-    TableScan: lineitem projection=[l_orderkey]",
+Aggregate: groupBy=[], aggr=[count(*)]
+  TableScan: lineitem projection=[l_orderkey]",
         );
     }
 }

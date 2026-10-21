@@ -9,9 +9,10 @@ use arrow::record_batch::RecordBatch;
 use sqlparser::ast::Statement;
 
 use crate::catalog::MemoryCatalog;
+use crate::cost::{display_with_estimates, CardinalityEstimator};
 use crate::error::Result;
 use crate::logical_plan::LogicalPlan;
-use crate::optimizer::Optimizer;
+use crate::optimizer::{Optimizer, OptimizerContext};
 use crate::physical_plan::{collect, display_plan, ExecutionPlan};
 use crate::physical_planner::PhysicalPlanner;
 use crate::planner::SqlToRel;
@@ -84,7 +85,13 @@ impl SessionContext {
         if self.disable_optimizer {
             Ok(plan.clone())
         } else {
-            self.optimizer.optimize(plan)
+            self.optimizer.optimize(plan, &self.optimizer_context())
+        }
+    }
+
+    fn optimizer_context(&self) -> OptimizerContext<'_> {
+        OptimizerContext {
+            catalog: Some(&self.catalog),
         }
     }
 
@@ -118,15 +125,21 @@ impl SessionContext {
         let optimized = if self.disable_optimizer {
             logical
         } else if verbose {
-            let trace = self.optimizer.optimize_with_trace(&logical)?;
+            let trace = self
+                .optimizer
+                .optimize_with_trace(&logical, &self.optimizer_context())?;
             for (rule, plan) in &trace {
                 rows.push((format!("logical_plan after {rule}"), plan.to_string()));
             }
             trace.last().map(|(_, p)| p.clone()).unwrap_or(logical)
         } else {
-            self.optimizer.optimize(&logical)?
+            self.optimizer
+                .optimize(&logical, &self.optimizer_context())?
         };
-        rows.push(("optimized_logical_plan".to_string(), optimized.to_string()));
+        rows.push((
+            "optimized_logical_plan".to_string(),
+            display_with_estimates(&optimized, &CardinalityEstimator::new(&self.catalog)),
+        ));
         let physical = self.create_physical_plan(&optimized)?;
         rows.push(("physical_plan".to_string(), display_plan(physical.as_ref())));
         Ok(rows)

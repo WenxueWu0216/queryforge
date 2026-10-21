@@ -18,6 +18,7 @@ SQL ──parse──> AST ──bind──> LogicalPlan ──plan──> Execu
 | 2 | Vectorized executor: CSV/Parquet/memory scan, filter, projection, limit | done |
 | 3 | Hash join (inner/outer/semi/anti), nested-loop join, hash aggregate, sort, top-k | done |
 | 4 | Rule optimizer: subquery decorrelation, constant folding, predicate & projection pushdown, EXPLAIN | done |
+| 5 | Column statistics (HyperLogLog NDV), cardinality estimation, DP join reordering, build-side selection | done |
 
 ## Layout
 
@@ -30,10 +31,13 @@ crates/
       expr.rs             logical expressions, type inference
       logical_plan.rs     logical operators
       planner.rs          SQL AST -> LogicalPlan (binder, incl. correlated subqueries)
-      optimizer/          rule-based rewrites of the logical plan
+      statistics.rs       row count, NULLs, min/max, NDV (HyperLogLog) per column
+      cost.rs             cardinality estimation (selectivity, join size)
+      optimizer/          rewrites of the logical plan
         decorrelate.rs          EXISTS / IN / scalar subqueries -> semi/anti/left joins
         constant_folding.rs     evaluate constant expressions, simplify boolean logic
         predicate_pushdown.rs   filters into joins and scans, outer -> inner join
+        join_reorder.rs         cost-based join order: DP over subsets (greedy above 12 tables)
         projection_pushdown.rs  read and carry only the columns that are used
       physical_expr.rs    expressions bound to column indices, evaluated with Arrow kernels
       physical_plan/      physical operators (pull-based iterators of RecordBatches)
@@ -60,6 +64,26 @@ Projection: customer.c_name                       Projection: customer.c_name
         Filter: orders.o_totalprice > 250000            Projection: orders.o_custkey
           TableScan: orders                               TableScan: orders projection=[o_custkey, o_totalprice]
     TableScan: customer                                                     filters=[orders.o_totalprice > 250000]
+```
+
+## Cost-based join ordering
+
+Statistics are collected per table on first use (one scan): row count, NULL count, min/max,
+and distinct counts estimated with a HyperLogLog sketch (2^14 registers, ~1% error).
+
+Cardinality estimation uses the classic assumptions — uniform values in [min, max],
+independent predicates, and key containment for joins (`|L ⋈ R| = |L|·|R| / max(ndv_L, ndv_R)`,
+with composite-key NDVs capped by the input size).
+
+A tree of inner joins is flattened into a join graph and ordered with dynamic programming over
+subsets of relations, minimizing C_out (the sum of intermediate result sizes) and avoiding cross
+products. The physical planner builds each hash table on the side with fewer estimated rows.
+`EXPLAIN` prints the estimate of every node:
+
+```
+Join: type=Inner, on=c.c_nationkey = n.n_nationkey  [est_rows=20]
+  TableScan: nation AS n projection=[n_nationkey, n_name]  [est_rows=5]
+  TableScan: customer AS c projection=[c_name, c_nationkey]  [est_rows=20]
 ```
 
 ## Testing

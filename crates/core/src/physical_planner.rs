@@ -5,6 +5,7 @@ use std::sync::Arc;
 use arrow::compute::SortOptions;
 
 use crate::catalog::{Catalog, TableSource};
+use crate::cost::CardinalityEstimator;
 use crate::error::{QfError, Result};
 pub use crate::expr::{conjunction, refers_only_to};
 use crate::expr::{split_conjunction, Expr, Operator};
@@ -309,9 +310,13 @@ impl<'a> PhysicalPlanner<'a> {
                 "NOT IN with more than one comparison".into(),
             ));
         }
-        // Semi/anti joins come from subqueries: build the hash table on the subquery
-        // (right) side and stream the outer side through it.
-        let swap = join_type.is_semi_or_anti();
+        // Build the hash table on the side with fewer estimated rows. Without statistics,
+        // semi/anti joins (from subqueries) build on the subquery side, others on the left.
+        let est = CardinalityEstimator::new(self.catalog);
+        let swap = match (est.estimate(left), est.estimate(right)) {
+            (Ok(l), Ok(r)) => l.rows > r.rows,
+            _ => join_type.is_semi_or_anti(),
+        };
         self.hash_join(HashJoinPlan {
             left,
             right,

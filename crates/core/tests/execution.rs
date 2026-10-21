@@ -285,7 +285,7 @@ fn equi_join_uses_hash_join_and_theta_join_uses_nested_loop() {
         .explain("SELECT * FROM customer c JOIN nation n ON c.c_nationkey = n.n_nationkey")
         .unwrap();
     assert!(
-        hash.contains("HashJoinExec: type=Inner, on=[(c_nationkey@2, n_nationkey@0)]"),
+        hash.contains("HashJoinExec: type=Inner, on=[(n_nationkey@0, c_nationkey@2)]"),
         "{hash}"
     );
     let theta = ctx
@@ -323,5 +323,18 @@ fn not_in_with_nulls_follows_sql_semantics() {
 | eve  |
 |      |
 +------+",
+    );
+}
+
+#[test]
+fn explain_shows_cardinality_estimates() {
+    let ctx = sample_context();
+    let text = ctx
+        .explain("SELECT o_orderkey FROM orders WHERE o_orderstatus = 'F'")
+        .unwrap();
+    // 60 orders, 3 distinct statuses -> about 20 rows
+    assert!(
+        text.contains("filters=[orders.o_orderstatus = 'F']  [est_rows=20]"),
+        "{text}"
     );
 }

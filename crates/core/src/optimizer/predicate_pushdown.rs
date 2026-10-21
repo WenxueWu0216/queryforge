@@ -9,7 +9,7 @@
 //!   into an inner join (outer join simplification).
 //! - Into TableScan: recorded as scan filters (used for Parquet pruning later).
 
-use super::OptimizerRule;
+use super::{OptimizerContext, OptimizerRule};
 use crate::error::Result;
 use crate::expr::{conjunction, refers_only_to, split_conjunction, Expr};
 use crate::logical_plan::{JoinType, LogicalPlan};
@@ -23,7 +23,7 @@ impl OptimizerRule for PredicatePushdown {
         "predicate_pushdown"
     }
 
-    fn rewrite(&self, plan: &LogicalPlan) -> Result<LogicalPlan> {
+    fn rewrite(&self, plan: &LogicalPlan, _ctx: &OptimizerContext<'_>) -> Result<LogicalPlan> {
         push_down(plan, vec![])
     }
 }

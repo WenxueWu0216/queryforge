@@ -9,7 +9,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
-use super::OptimizerRule;
+use super::{OptimizerContext, OptimizerRule};
 use crate::error::Result;
 use crate::expr::{Expr, Operator, ScalarValue};
 use crate::logical_plan::LogicalPlan;
@@ -24,7 +24,7 @@ impl OptimizerRule for ConstantFolding {
         "constant_folding"
     }
 
-    fn rewrite(&self, plan: &LogicalPlan) -> Result<LogicalPlan> {
+    fn rewrite(&self, plan: &LogicalPlan, _ctx: &OptimizerContext<'_>) -> Result<LogicalPlan> {
         plan.transform_up(&mut |node| fold_node(node))
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod context;
+pub mod cost;
 pub mod error;
 pub mod expr;
 pub mod logical_plan;
@@ -12,6 +13,7 @@ pub mod physical_planner;
 pub mod planner;
 pub mod schema;
 pub mod sql;
+pub mod statistics;
 
 pub use context::SessionContext;
 pub use error::{QfError, Result};
