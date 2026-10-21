@@ -12,6 +12,8 @@ arrow = { version = "60", default-features = false, features = ["csv", "prettypr
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
 sqlparser = "0.63"
 thiserror = "2"
+hashbrown = "0.17"
+rusqlite = { version = "0.40", features = ["bundled"] }
 queryforge-core = { path = "crates/core" }
 
 [profile.release]

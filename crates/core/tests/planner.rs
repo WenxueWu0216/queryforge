@@ -221,8 +221,20 @@ fn unsupported_features_are_reported() {
         "SELECT o_orderkey FROM orders WHERE o_orderkey IN (SELECT 1)",
         "SELECT upper(c_name) FROM customer",
         "WITH t AS (SELECT 1) SELECT * FROM t",
-        "SELECT o_orderkey FROM orders ORDER BY o_totalprice",
     ] {
         assert!(plan_error(sql).starts_with("Not implemented"), "{sql}");
     }
+}
+
+#[test]
+fn order_by_column_not_in_select_list() {
+    let actual = plan("SELECT o_orderkey FROM orders ORDER BY o_totalprice DESC");
+    let expected = "\
+Projection: orders.o_orderkey
+  Sort: __qf_sort_0 DESC NULLS FIRST
+    Projection: orders.o_orderkey, orders.o_totalprice AS __qf_sort_0
+      TableScan: orders";
+    assert_eq!(actual, expected);
+    let err = plan_error("SELECT DISTINCT o_custkey FROM orders ORDER BY o_totalprice");
+    assert!(err.contains("must appear in the select list"), "{err}");
 }

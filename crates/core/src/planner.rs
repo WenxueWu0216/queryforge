@@ -22,6 +22,14 @@ pub struct SqlToRel<'a> {
     catalog: &'a dyn Catalog,
 }
 
+/// Where an ORDER BY key comes from.
+enum OrderKey {
+    /// Already an output column of the SELECT.
+    Output(Expr),
+    /// Must be computed as an extra (hidden) projection column.
+    Hidden(Expr),
+}
+
 /// Aggregation context: the expressions an Aggregate node computes, and its output schema.
 struct AggContext {
     targets: Vec<Expr>,
@@ -132,7 +140,8 @@ impl<'a> SqlToRel<'a> {
         }
 
         // 5. Projection
-        plan = LogicalPlan::projection(plan, select_exprs.clone())?;
+        let pre_projection = plan;
+        plan = LogicalPlan::projection(pre_projection.clone(), select_exprs.clone())?;
 
         // 6. DISTINCT = group by every output column
         let distinct = match select.distinct {
@@ -150,15 +159,35 @@ impl<'a> SqlToRel<'a> {
             plan = LogicalPlan::aggregate(plan, cols, vec![])?;
         }
 
-        // 7. ORDER BY
+        // 7. ORDER BY. Keys not in the SELECT list are computed as hidden columns,
+        //    sorted on, and then projected away.
         if let Some(order_by) = order_by {
-            plan = self.plan_order_by(
-                plan,
+            let (sort_exprs, hidden) = self.plan_order_by(
                 order_by,
+                plan.schema(),
                 &from_schema,
                 agg_ctx.as_ref(),
                 &select_exprs,
             )?;
+            if hidden.is_empty() {
+                plan = LogicalPlan::sort(plan, sort_exprs)?;
+            } else {
+                if distinct {
+                    return Err(plan_err(
+                        "for SELECT DISTINCT, ORDER BY expressions must appear in the select list",
+                    ));
+                }
+                let visible = select_exprs.len();
+                let mut exprs = select_exprs.clone();
+                exprs.extend(hidden);
+                plan = LogicalPlan::projection(pre_projection, exprs)?;
+                plan = LogicalPlan::sort(plan, sort_exprs)?;
+                let keep = plan.schema().fields()[..visible]
+                    .iter()
+                    .map(|f| Expr::Column(f.column()))
+                    .collect();
+                plan = LogicalPlan::projection(plan, keep)?;
+            }
         }
         Ok(plan)
     }
@@ -271,34 +300,45 @@ impl<'a> SqlToRel<'a> {
         Ok(out)
     }
 
+    /// Resolve ORDER BY items. Returns the sort keys and any hidden expressions that must
+    /// be appended to the projection (named `__qf_sort_<i>`).
     fn plan_order_by(
         &self,
-        plan: LogicalPlan,
         order_by: OrderBy,
+        output: &QfSchema,
         from_schema: &QfSchema,
         agg: Option<&AggContext>,
         select_exprs: &[Expr],
-    ) -> Result<LogicalPlan> {
+    ) -> Result<(Vec<SortExpr>, Vec<Expr>)> {
         let items = match order_by.kind {
             OrderByKind::Expressions(items) => items,
             OrderByKind::All(_) => return Err(not_impl("ORDER BY ALL")),
         };
         let mut sort_exprs = Vec::new();
+        let mut hidden: Vec<Expr> = Vec::new();
         for item in items {
             let asc = !matches!(item.options.sort, Some(OrderBySort::Desc));
             let nulls_first = item.options.nulls_first.unwrap_or(!asc);
             let expr =
-                self.order_by_expr(item.expr, plan.schema(), from_schema, agg, select_exprs)?;
+                match self.order_by_expr(item.expr, output, from_schema, agg, select_exprs)? {
+                    OrderKey::Output(e) => e,
+                    OrderKey::Hidden(e) => {
+                        let name = format!("__qf_sort_{}", hidden.len());
+                        hidden.push(e.alias(&name));
+                        Expr::Column(Column::from_name(&name))
+                    }
+                };
             sort_exprs.push(SortExpr {
                 expr,
                 asc,
                 nulls_first,
             });
         }
-        LogicalPlan::sort(plan, sort_exprs)
+        Ok((sort_exprs, hidden))
     }
 
-    /// Resolve one ORDER BY key: position, output column/alias, or a SELECT-list expression.
+    /// Resolve one ORDER BY key: position, output column/alias, a SELECT-list expression,
+    /// or (otherwise) an expression over the FROM scope that becomes a hidden column.
     fn order_by_expr(
         &self,
         e: SqlExpr,
@@ -306,25 +346,23 @@ impl<'a> SqlToRel<'a> {
         from_schema: &QfSchema,
         agg: Option<&AggContext>,
         select_exprs: &[Expr],
-    ) -> Result<Expr> {
+    ) -> Result<OrderKey> {
         if let Some(n) = literal_usize(&e) {
             if n == 0 || n > output.len() {
                 return Err(plan_err(format!("ORDER BY position {n} is out of range")));
             }
-            return Ok(Expr::Column(output.field(n - 1).column()));
+            return Ok(OrderKey::Output(Expr::Column(output.field(n - 1).column())));
         }
         if let Ok(expr) = self.sql_to_expr(e.clone(), output) {
-            return Ok(expr);
+            return Ok(OrderKey::Output(expr));
         }
         let mut expr = self.sql_to_expr(e, from_schema)?;
         if let Some(ctx) = agg {
             expr = rewrite_for_aggregate(&expr, ctx)?;
         }
         match select_exprs.iter().position(|s| s.unalias() == &expr) {
-            Some(i) => Ok(Expr::Column(output.field(i).column())),
-            None => Err(not_impl(format!(
-                "ORDER BY {expr}: expression must appear in the SELECT list"
-            ))),
+            Some(i) => Ok(OrderKey::Output(Expr::Column(output.field(i).column()))),
+            None => Ok(OrderKey::Hidden(expr)),
         }
     }
 

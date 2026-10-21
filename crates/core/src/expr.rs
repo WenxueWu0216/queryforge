@@ -277,6 +277,23 @@ pub enum Expr {
     },
 }
 
+/// Split `a AND b AND c` into `[a, b, c]`.
+pub fn split_conjunction(expr: &Expr) -> Vec<&Expr> {
+    match expr {
+        Expr::BinaryExpr {
+            left,
+            op: Operator::And,
+            right,
+        } => {
+            let mut out = split_conjunction(left);
+            out.extend(split_conjunction(right));
+            out
+        }
+        Expr::Alias(inner, _) => split_conjunction(inner),
+        other => vec![other],
+    }
+}
+
 /// Column reference by (optional) qualifier and name.
 pub fn col(relation: Option<&str>, name: &str) -> Expr {
     Expr::Column(Column::new(relation, name))

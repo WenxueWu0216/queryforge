@@ -9,10 +9,14 @@ use arrow::record_batch::RecordBatch;
 
 use crate::error::Result;
 
+pub mod aggregate;
 pub mod filter;
+pub mod hash_join;
 pub mod limit;
+pub mod nested_loop_join;
 pub mod projection;
 pub mod scan;
+pub mod sort;
 
 /// Target number of rows per batch produced by scans.
 pub const BATCH_SIZE: usize = 8192;

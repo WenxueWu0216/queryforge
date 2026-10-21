@@ -16,6 +16,7 @@ SQL ──parse──> AST ──bind──> LogicalPlan ──plan──> Execu
 | 0 | Workspace, CI, Arrow/Parquet smoke tests | done |
 | 1 | `Expr`, `LogicalPlan`, SQL binder with type checking | done |
 | 2 | Vectorized executor: CSV/Parquet/memory scan, filter, projection, limit | done |
+| 3 | Hash join (inner/outer/semi/anti), nested-loop join, hash aggregate, sort, top-k | done |
 
 ## Layout
 
@@ -30,11 +31,22 @@ crates/
       planner.rs          SQL AST -> LogicalPlan (binder)
       physical_expr.rs    expressions bound to column indices, evaluated with Arrow kernels
       physical_plan/      physical operators (pull-based iterators of RecordBatches)
+        hash_join.rs        build/probe hash join, row-encoded keys, outer/semi/anti/null-aware
+        nested_loop_join.rs joins without equality keys
+        aggregate.rs        hash aggregation with vectorized per-group accumulators
+        sort.rs             full sort and bounded-memory top-k
       physical_planner.rs LogicalPlan -> ExecutionPlan
       context.rs          SessionContext: register tables, run SQL
   cli/                    `qf` command-line binary
 data/sample/              small TPC-H-like CSV files (scripts/gen_sample_data.py)
 ```
+
+## Testing
+
+- Unit tests next to each operator (join types, NULL semantics, top-k across batches).
+- `tests/execution.rs`: end-to-end SQL tests with expected tables.
+- `tests/sqlite_oracle.rs`: differential tests — the same queries run on QueryForge and on SQLite
+  (via `rusqlite`) over `data/sample`, and the results are compared row by row.
 
 ## Build & run
 

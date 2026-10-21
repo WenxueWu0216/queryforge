@@ -85,7 +85,7 @@ pub enum PhysicalExpr {
 }
 
 /// Common type two operands are cast to before a comparison.
-fn comparison_type(l: &DataType, r: &DataType) -> Result<DataType> {
+pub(crate) fn comparison_type(l: &DataType, r: &DataType) -> Result<DataType> {
     Ok(match (l, r) {
         _ if l == r => l.clone(),
         (DataType::Null, other) | (other, DataType::Null) => other.clone(),
@@ -97,7 +97,7 @@ fn comparison_type(l: &DataType, r: &DataType) -> Result<DataType> {
     })
 }
 
-fn cast_if_needed(expr: PhysicalExpr, from: &DataType, to: &DataType) -> PhysicalExpr {
+pub(crate) fn cast_if_needed(expr: PhysicalExpr, from: &DataType, to: &DataType) -> PhysicalExpr {
     if from == to {
         expr
     } else if let PhysicalExpr::Literal(v, _) = expr {

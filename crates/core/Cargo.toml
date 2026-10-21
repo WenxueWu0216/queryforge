@@ -9,3 +9,7 @@ arrow.workspace = true
 parquet.workspace = true
 sqlparser.workspace = true
 thiserror.workspace = true
+hashbrown.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true

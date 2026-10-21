@@ -225,3 +225,67 @@ fn explain_shows_both_plans() {
     );
     assert!(text.contains("CsvExec"), "{text}");
 }
+
+#[test]
+fn group_by_with_null_keys_and_counts() {
+    let ctx = people();
+    // age IS NULL for bob: NULL forms its own group; COUNT(col) skips NULLs.
+    assert_query(
+        &ctx,
+        "SELECT age > 30 AS senior, COUNT(*) AS n, COUNT(score) AS scored, MAX(name) AS last \
+         FROM people GROUP BY age > 30 ORDER BY senior",
+        "
++--------+---+--------+------+
+| senior | n | scored | last |
++--------+---+--------+------+
+| false  | 2 | 1      | dan  |
+| true   | 3 | 3      | eve  |
+|        | 1 | 1      | bob  |
++--------+---+--------+------+",
+    );
+}
+
+#[test]
+fn null_join_keys_never_match() {
+    let ctx = people();
+    assert_query(
+        &ctx,
+        "SELECT a.id, b.id FROM people a JOIN people b ON a.age = b.age ORDER BY a.id",
+        "
++----+----+
+| id | id |
++----+----+
+| 1  | 1  |
+| 3  | 3  |
+| 4  | 4  |
+| 5  | 5  |
+| 6  | 6  |
++----+----+",
+    );
+}
+
+#[test]
+fn top_k_uses_bounded_operator() {
+    let ctx = sample_context();
+    let text = ctx
+        .explain("SELECT o_orderkey FROM orders ORDER BY o_totalprice DESC LIMIT 3")
+        .unwrap();
+    assert!(text.contains("TopKExec: k=3"), "{text}");
+    assert!(!text.contains("SortExec"), "{text}");
+}
+
+#[test]
+fn equi_join_uses_hash_join_and_theta_join_uses_nested_loop() {
+    let ctx = sample_context();
+    let hash = ctx
+        .explain("SELECT * FROM customer c JOIN nation n ON c.c_nationkey = n.n_nationkey")
+        .unwrap();
+    assert!(
+        hash.contains("HashJoinExec: type=Inner, on=[(c_nationkey@2, n_nationkey@0)]"),
+        "{hash}"
+    );
+    let theta = ctx
+        .explain("SELECT * FROM nation a JOIN nation b ON a.n_nationkey < b.n_nationkey")
+        .unwrap();
+    assert!(theta.contains("NestedLoopJoinExec"), "{theta}");
+}
