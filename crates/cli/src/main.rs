@@ -1,37 +1,107 @@
 //! `qf` command-line entry point.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
-use queryforge_core::catalog::demo_catalog;
-use queryforge_core::planner::SqlToRel;
+use arrow::util::pretty::pretty_format_batches;
+use queryforge_core::catalog::{demo_catalog, MemoryCatalog};
 use queryforge_core::sql::parse_sql;
-use queryforge_core::Result;
+use queryforge_core::{Result, SessionContext};
 
-fn run(sql: &str, show_ast: bool) -> Result<()> {
-    if show_ast {
-        let statement = parse_sql(sql)?;
-        println!("{statement:#?}");
+const USAGE: &str = "\
+usage: qf [OPTIONS] \"<SQL>\"
+
+options:
+  --data <DIR>   register every .csv/.parquet file in DIR as a table (default: data/sample)
+  --explain      print the logical and physical plans instead of running the query
+  --logical      print only the logical plan
+  --ast          print the parsed SQL syntax tree";
+
+#[derive(Default)]
+struct Args {
+    data: Option<PathBuf>,
+    explain: bool,
+    logical: bool,
+    ast: bool,
+    sql: String,
+}
+
+fn parse_args() -> std::result::Result<Args, String> {
+    let mut args = Args::default();
+    let mut sql_parts = Vec::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--data" => args.data = Some(it.next().ok_or("--data needs a directory")?.into()),
+            "--explain" => args.explain = true,
+            "--logical" => args.logical = true,
+            "--ast" => args.ast = true,
+            "-h" | "--help" => return Err(String::new()),
+            other if other.starts_with("--") => return Err(format!("unknown option {other}")),
+            other => sql_parts.push(other.to_string()),
+        }
+    }
+    args.sql = sql_parts.join(" ");
+    if args.sql.trim().is_empty() {
+        return Err("missing SQL".into());
+    }
+    Ok(args)
+}
+
+fn build_context(data: Option<PathBuf>) -> Result<SessionContext> {
+    let dir = data.or_else(|| {
+        let default = PathBuf::from("data/sample");
+        default.is_dir().then_some(default)
+    });
+    let catalog = match dir {
+        Some(dir) => {
+            let mut catalog = MemoryCatalog::new();
+            catalog.register_dir(&dir)?;
+            catalog
+        }
+        None => demo_catalog(),
+    };
+    Ok(SessionContext::with_catalog(catalog))
+}
+
+fn run(args: Args) -> Result<()> {
+    if args.ast {
+        println!("{:#?}", parse_sql(&args.sql)?);
         return Ok(());
     }
-    let catalog = demo_catalog();
-    let planner = SqlToRel::new(&catalog);
-    let plan = planner.sql_to_plan(sql)?;
-    println!("{plan}");
+    let ctx = build_context(args.data)?;
+    if args.logical {
+        println!("{}", ctx.create_logical_plan(&args.sql)?);
+        return Ok(());
+    }
+    if args.explain {
+        println!("{}", ctx.explain(&args.sql)?);
+        return Ok(());
+    }
+    let start = Instant::now();
+    let batches = ctx.sql(&args.sql)?;
+    let elapsed = start.elapsed();
+    let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    if !batches.is_empty() {
+        println!("{}", pretty_format_batches(&batches)?);
+    }
+    println!("{rows} row(s) in {:.3} ms", elapsed.as_secs_f64() * 1000.0);
     Ok(())
 }
 
 fn main() -> ExitCode {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let show_ast = args.first().is_some_and(|a| a == "--ast");
-    if show_ast {
-        args.remove(0);
-    }
-    let sql = args.join(" ");
-    if sql.trim().is_empty() {
-        eprintln!("usage: qf [--ast] \"<SQL>\"");
-        return ExitCode::from(2);
-    }
-    match run(&sql, show_ast) {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(msg) => {
+            if !msg.is_empty() {
+                eprintln!("error: {msg}\n");
+            }
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");

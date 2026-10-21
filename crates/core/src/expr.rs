@@ -1,8 +1,14 @@
 //! Logical expressions: the tree form of everything that appears in SELECT, WHERE, ON, ...
 
 use std::fmt;
+use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field};
+use arrow::array::{
+    new_null_array, Array, ArrayRef, AsArray, BooleanArray, Date32Array, Float64Array, Int64Array,
+    StringArray,
+};
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Date32Type, Field, Float64Type, Int64Type};
 
 use crate::error::{QfError, Result};
 use crate::schema::{QfField, QfSchema};
@@ -15,6 +21,8 @@ pub enum ScalarValue {
     Int64(i64),
     Float64(f64),
     Utf8(String),
+    /// Days since 1970-01-01.
+    Date32(i32),
 }
 
 impl ScalarValue {
@@ -26,7 +34,58 @@ impl ScalarValue {
             ScalarValue::Int64(_) => DataType::Int64,
             ScalarValue::Float64(_) => DataType::Float64,
             ScalarValue::Utf8(_) => DataType::Utf8,
+            ScalarValue::Date32(_) => DataType::Date32,
         }
+    }
+
+    /// True for SQL NULL.
+    pub fn is_null(&self) -> bool {
+        matches!(self, ScalarValue::Null)
+    }
+
+    /// A typed NULL is represented by `ScalarValue::Null`; arrays of it get the requested type.
+    pub fn to_array(&self, len: usize) -> ArrayRef {
+        match self {
+            ScalarValue::Null => new_null_array(&DataType::Null, len),
+            ScalarValue::Boolean(v) => Arc::new(BooleanArray::from(vec![*v; len])),
+            ScalarValue::Int64(v) => Arc::new(Int64Array::from_value(*v, len)),
+            ScalarValue::Float64(v) => Arc::new(Float64Array::from_value(*v, len)),
+            ScalarValue::Utf8(v) => {
+                Arc::new(StringArray::from_iter_values(std::iter::repeat_n(v, len)))
+            }
+            ScalarValue::Date32(v) => Arc::new(Date32Array::from_value(*v, len)),
+        }
+    }
+
+    /// Array of `len` copies of this value, cast to `data_type` (used for typed NULLs).
+    pub fn to_array_of_type(&self, len: usize, data_type: &DataType) -> Result<ArrayRef> {
+        if self.is_null() {
+            return Ok(new_null_array(data_type, len));
+        }
+        let array = self.to_array(len);
+        if array.data_type() == data_type {
+            Ok(array)
+        } else {
+            Ok(cast(&array, data_type)?)
+        }
+    }
+
+    /// Read element `i` of an array as a scalar.
+    pub fn try_from_array(array: &dyn Array, i: usize) -> Result<Self> {
+        if array.is_null(i) {
+            return Ok(ScalarValue::Null);
+        }
+        Ok(match array.data_type() {
+            DataType::Null => ScalarValue::Null,
+            DataType::Boolean => ScalarValue::Boolean(array.as_boolean().value(i)),
+            DataType::Int64 => ScalarValue::Int64(array.as_primitive::<Int64Type>().value(i)),
+            DataType::Float64 => ScalarValue::Float64(array.as_primitive::<Float64Type>().value(i)),
+            DataType::Utf8 => ScalarValue::Utf8(array.as_string::<i32>().value(i).to_string()),
+            DataType::Date32 => ScalarValue::Date32(array.as_primitive::<Date32Type>().value(i)),
+            other => {
+                return Err(QfError::NotImplemented(format!("scalar of type {other}")));
+            }
+        })
     }
 }
 
@@ -38,6 +97,10 @@ impl fmt::Display for ScalarValue {
             ScalarValue::Int64(v) => write!(f, "{v}"),
             ScalarValue::Float64(v) => write!(f, "{v:?}"),
             ScalarValue::Utf8(s) => write!(f, "'{s}'"),
+            ScalarValue::Date32(d) => match Date32Type::to_naive_date_opt(*d) {
+                Some(date) => write!(f, "DATE '{date}'"),
+                None => write!(f, "DATE({d})"),
+            },
         }
     }
 }

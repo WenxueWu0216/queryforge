@@ -1,12 +1,13 @@
 //! SQL planner (binder): turns a sqlparser AST into a type-checked LogicalPlan.
 
-use arrow::datatypes::DataType;
+use arrow::compute::kernels::cast_utils::Parser;
+use arrow::datatypes::{DataType, Date32Type};
 use sqlparser::ast::{
     BinaryOperator, DataType as SqlDataType, Distinct, DuplicateTreatment, Expr as SqlExpr,
     Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint,
     JoinOperator, LimitClause, ObjectName, ObjectNamePart, OrderBy, OrderByKind, OrderBySort,
     Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
-    TableFactor, TableWithJoins, UnaryOperator, Value,
+    TableFactor, TableWithJoins, TypedString, UnaryOperator, Value,
 };
 
 use crate::catalog::Catalog;
@@ -343,6 +344,7 @@ impl<'a> SqlToRel<'a> {
                 ))),
             },
             SqlExpr::Value(v) => Ok(Expr::Literal(sql_value_to_scalar(v.value)?)),
+            SqlExpr::TypedString(ts) => Ok(Expr::Literal(typed_string_to_scalar(ts)?)),
             SqlExpr::Nested(inner) => self.sql_to_expr(*inner, schema),
             SqlExpr::BinaryOp { left, op, right } => Ok(Expr::BinaryExpr {
                 left: Box::new(self.sql_to_expr(*left, schema)?),
@@ -594,6 +596,20 @@ fn sql_value_to_scalar(v: Value) -> Result<ScalarValue> {
         Value::Boolean(b) => Ok(ScalarValue::Boolean(b)),
         Value::Null => Ok(ScalarValue::Null),
         other => Err(not_impl(format!("literal {other}"))),
+    }
+}
+
+/// `DATE '1998-12-01'` -> Date32 literal.
+fn typed_string_to_scalar(ts: TypedString) -> Result<ScalarValue> {
+    let text = match ts.value.value {
+        Value::SingleQuotedString(s) => s,
+        other => return Err(plan_err(format!("expected a quoted string, got {other}"))),
+    };
+    match ts.data_type {
+        SqlDataType::Date => Date32Type::parse(&text)
+            .map(ScalarValue::Date32)
+            .ok_or_else(|| plan_err(format!("invalid date literal '{text}'"))),
+        other => Err(not_impl(format!("typed literal {other} '{text}'"))),
     }
 }
 

@@ -1,0 +1,70 @@
+//! Physical operators. Each operator pulls RecordBatches from its children and
+//! produces RecordBatches: a pipelined, vectorized iterator model.
+
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
+
+use crate::error::Result;
+
+pub mod filter;
+pub mod limit;
+pub mod projection;
+pub mod scan;
+
+/// Target number of rows per batch produced by scans.
+pub const BATCH_SIZE: usize = 8192;
+
+/// A stream of batches produced by an operator.
+pub type BatchStream = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
+
+/// A node in a physical plan.
+pub trait ExecutionPlan: Debug + Send + Sync {
+    /// Operator name, e.g. `FilterExec`.
+    fn name(&self) -> &'static str;
+
+    /// Output schema. Column `i` corresponds to column `i` of the logical node.
+    fn schema(&self) -> SchemaRef;
+
+    /// Child operators.
+    fn children(&self) -> Vec<Arc<dyn ExecutionPlan>>;
+
+    /// Operator-specific details for EXPLAIN (without the name).
+    fn details(&self) -> String;
+
+    /// Start executing and return the output stream.
+    fn execute(&self) -> Result<BatchStream>;
+}
+
+/// Indented physical plan, one operator per line.
+pub fn display_plan(plan: &dyn ExecutionPlan) -> String {
+    let mut lines = Vec::new();
+    fn walk(p: &dyn ExecutionPlan, depth: usize, lines: &mut Vec<String>) {
+        let details = p.details();
+        let line = if details.is_empty() {
+            p.name().to_string()
+        } else {
+            format!("{}: {details}", p.name())
+        };
+        lines.push(format!("{}{line}", "  ".repeat(depth)));
+        for child in p.children() {
+            walk(child.as_ref(), depth + 1, lines);
+        }
+    }
+    walk(plan, 0, &mut lines);
+    lines.join("\n")
+}
+
+/// Run a plan to completion and gather all non-empty output batches.
+pub fn collect(plan: &dyn ExecutionPlan) -> Result<Vec<RecordBatch>> {
+    let mut out = Vec::new();
+    for batch in plan.execute()? {
+        let batch = batch?;
+        if batch.num_rows() > 0 {
+            out.push(batch);
+        }
+    }
+    Ok(out)
+}

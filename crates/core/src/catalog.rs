@@ -1,22 +1,55 @@
-//! Catalog: maps table names to their schemas.
+//! Catalog: maps table names to their schemas and data sources.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arrow::csv::reader::Format;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::record_batch::RecordBatch;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::error::{QfError, Result};
 
-/// Anything that can look up a table's schema by name.
-pub trait Catalog {
-    /// Return the Arrow schema of `name`, or a planning error if it does not exist.
-    fn table_schema(&self, name: &str) -> Result<SchemaRef>;
+/// Where a table's rows live.
+#[derive(Debug, Clone)]
+pub enum TableSource {
+    /// Batches held in memory.
+    Memory(Vec<RecordBatch>),
+    /// A CSV file.
+    Csv {
+        path: PathBuf,
+        has_header: bool,
+        delimiter: u8,
+    },
+    /// A Parquet file.
+    Parquet { path: PathBuf },
 }
 
-/// A catalog backed by an in-memory hash map.
+/// A registered table.
+#[derive(Debug, Clone)]
+pub struct TableEntry {
+    pub name: String,
+    pub schema: SchemaRef,
+    pub source: TableSource,
+}
+
+/// Anything that can look up tables by name.
+pub trait Catalog: Send + Sync {
+    /// The table called `name`, or a planning error if it does not exist.
+    fn table(&self, name: &str) -> Result<Arc<TableEntry>>;
+
+    /// Arrow schema of `name`.
+    fn table_schema(&self, name: &str) -> Result<SchemaRef> {
+        Ok(self.table(name)?.schema.clone())
+    }
+}
+
+/// A catalog backed by an in-memory hash map. Names are stored lowercase.
 #[derive(Debug, Default)]
 pub struct MemoryCatalog {
-    tables: HashMap<String, SchemaRef>,
+    tables: HashMap<String, Arc<TableEntry>>,
 }
 
 impl MemoryCatalog {
@@ -25,56 +58,194 @@ impl MemoryCatalog {
         Self::default()
     }
 
-    /// Register (or replace) a table. Names are stored lowercase.
+    /// Register (or replace) a table entry.
+    pub fn register(&mut self, entry: TableEntry) {
+        let name = entry.name.to_lowercase();
+        self.tables
+            .insert(name.clone(), Arc::new(TableEntry { name, ..entry }));
+    }
+
+    /// Register an empty in-memory table (useful for planning-only tests).
     pub fn register_table(&mut self, name: &str, schema: SchemaRef) {
-        self.tables.insert(name.to_lowercase(), schema);
+        self.register_batches(name, schema, vec![])
+            .expect("an empty table always matches its schema");
+    }
+
+    /// Register in-memory batches; every batch must have exactly `schema`'s types.
+    pub fn register_batches(
+        &mut self,
+        name: &str,
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    ) -> Result<()> {
+        for b in &batches {
+            if b.schema().fields().len() != schema.fields().len()
+                || b.schema()
+                    .fields()
+                    .iter()
+                    .zip(schema.fields())
+                    .any(|(a, e)| a.data_type() != e.data_type())
+            {
+                return Err(QfError::Plan(format!(
+                    "batch schema {} does not match table schema {}",
+                    b.schema(),
+                    schema
+                )));
+            }
+        }
+        self.register(TableEntry {
+            name: name.to_string(),
+            schema,
+            source: TableSource::Memory(batches),
+        });
+        Ok(())
+    }
+
+    /// Register a CSV file. If `schema` is `None` it is inferred from the file.
+    pub fn register_csv(
+        &mut self,
+        name: &str,
+        path: impl AsRef<Path>,
+        schema: Option<SchemaRef>,
+        has_header: bool,
+    ) -> Result<()> {
+        let path = path.as_ref().to_path_buf();
+        let schema = match schema {
+            Some(s) => s,
+            None => {
+                let file = File::open(&path)?;
+                let format = Format::default().with_header(has_header);
+                let (inferred, _) = format.infer_schema(file, Some(1000))?;
+                Arc::new(inferred)
+            }
+        };
+        self.register(TableEntry {
+            name: name.to_string(),
+            schema,
+            source: TableSource::Csv {
+                path,
+                has_header,
+                delimiter: b',',
+            },
+        });
+        Ok(())
+    }
+
+    /// Register a Parquet file; the schema comes from the file footer.
+    pub fn register_parquet(&mut self, name: &str, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref().to_path_buf();
+        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(&path)?)?;
+        let schema = builder.schema().clone();
+        self.register(TableEntry {
+            name: name.to_string(),
+            schema,
+            source: TableSource::Parquet { path },
+        });
+        Ok(())
+    }
+
+    /// Register every `*.csv` and `*.parquet` file in `dir`, named after the file stem.
+    pub fn register_dir(&mut self, dir: impl AsRef<Path>) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir.as_ref())?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::io::Result<_>>()?;
+        paths.sort();
+        for path in paths {
+            let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) else {
+                continue;
+            };
+            let name = stem.to_string_lossy().to_lowercase();
+            match ext.to_string_lossy().as_ref() {
+                "csv" => self.register_csv(&name, &path, None, true)?,
+                "parquet" => self.register_parquet(&name, &path)?,
+                _ => continue,
+            }
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    /// Names of all registered tables, sorted.
+    pub fn table_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tables.keys().cloned().collect();
+        names.sort();
+        names
     }
 }
 
 impl Catalog for MemoryCatalog {
-    fn table_schema(&self, name: &str) -> Result<SchemaRef> {
+    fn table(&self, name: &str) -> Result<Arc<TableEntry>> {
         self.tables.get(name).cloned().ok_or_else(|| {
-            let mut names: Vec<&String> = self.tables.keys().collect();
-            names.sort();
-            QfError::Plan(format!("table '{name}' not found; known tables: {names:?}"))
+            QfError::Plan(format!(
+                "table '{name}' not found; known tables: {:?}",
+                self.table_names()
+            ))
         })
     }
 }
 
-/// A small subset of the TPC-H schema, used by the CLI and tests until stage 6.
+/// Schemas of a small subset of TPC-H, matching the CSV files in `data/sample`.
+pub fn demo_schemas() -> Vec<(&'static str, SchemaRef)> {
+    vec![
+        (
+            "customer",
+            Arc::new(Schema::new(vec![
+                Field::new("c_custkey", DataType::Int64, false),
+                Field::new("c_name", DataType::Utf8, false),
+                Field::new("c_nationkey", DataType::Int64, false),
+                Field::new("c_acctbal", DataType::Float64, false),
+                Field::new("c_mktsegment", DataType::Utf8, false),
+            ])),
+        ),
+        (
+            "orders",
+            Arc::new(Schema::new(vec![
+                Field::new("o_orderkey", DataType::Int64, false),
+                Field::new("o_custkey", DataType::Int64, false),
+                Field::new("o_orderstatus", DataType::Utf8, false),
+                Field::new("o_totalprice", DataType::Float64, false),
+                Field::new("o_orderdate", DataType::Date32, false),
+                Field::new("o_orderpriority", DataType::Utf8, false),
+            ])),
+        ),
+        (
+            "lineitem",
+            Arc::new(Schema::new(vec![
+                Field::new("l_orderkey", DataType::Int64, false),
+                Field::new("l_quantity", DataType::Float64, false),
+                Field::new("l_extendedprice", DataType::Float64, false),
+                Field::new("l_discount", DataType::Float64, false),
+                Field::new("l_returnflag", DataType::Utf8, false),
+                Field::new("l_shipdate", DataType::Date32, false),
+            ])),
+        ),
+        (
+            "nation",
+            Arc::new(Schema::new(vec![
+                Field::new("n_nationkey", DataType::Int64, false),
+                Field::new("n_name", DataType::Utf8, false),
+                Field::new("n_regionkey", DataType::Int64, false),
+            ])),
+        ),
+    ]
+}
+
+/// Catalog with the demo schemas and no data (for planning-only tests).
 pub fn demo_catalog() -> MemoryCatalog {
     let mut catalog = MemoryCatalog::new();
-    catalog.register_table(
-        "customer",
-        Arc::new(Schema::new(vec![
-            Field::new("c_custkey", DataType::Int64, false),
-            Field::new("c_name", DataType::Utf8, false),
-            Field::new("c_nationkey", DataType::Int64, false),
-            Field::new("c_acctbal", DataType::Float64, false),
-            Field::new("c_mktsegment", DataType::Utf8, false),
-        ])),
-    );
-    catalog.register_table(
-        "orders",
-        Arc::new(Schema::new(vec![
-            Field::new("o_orderkey", DataType::Int64, false),
-            Field::new("o_custkey", DataType::Int64, false),
-            Field::new("o_orderstatus", DataType::Utf8, false),
-            Field::new("o_totalprice", DataType::Float64, false),
-            Field::new("o_orderdate", DataType::Date32, false),
-            Field::new("o_orderpriority", DataType::Utf8, false),
-        ])),
-    );
-    catalog.register_table(
-        "lineitem",
-        Arc::new(Schema::new(vec![
-            Field::new("l_orderkey", DataType::Int64, false),
-            Field::new("l_quantity", DataType::Float64, false),
-            Field::new("l_extendedprice", DataType::Float64, false),
-            Field::new("l_discount", DataType::Float64, false),
-            Field::new("l_returnflag", DataType::Utf8, false),
-            Field::new("l_shipdate", DataType::Date32, false),
-        ])),
-    );
+    for (name, schema) in demo_schemas() {
+        catalog.register_table(name, schema);
+    }
     catalog
+}
+
+/// Catalog with the demo schemas backed by the CSV files in `dir` (e.g. `data/sample`).
+pub fn sample_catalog(dir: impl AsRef<Path>) -> Result<MemoryCatalog> {
+    let mut catalog = MemoryCatalog::new();
+    for (name, schema) in demo_schemas() {
+        let path = dir.as_ref().join(format!("{name}.csv"));
+        catalog.register_csv(name, path, Some(schema), true)?;
+    }
+    Ok(catalog)
 }

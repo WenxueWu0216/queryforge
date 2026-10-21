@@ -1,0 +1,6 @@
+n_nationkey,n_name,n_regionkey
+0,ALGERIA,0
+1,BRAZIL,1
+2,CANADA,2
+3,FRANCE,0
+4,JAPAN,1
