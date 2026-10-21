@@ -21,6 +21,10 @@ pub enum QfError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
+    /// Semantic error found while planning: unknown table/column, type mismatch, ...
+    #[error("Planning error: {0}")]
+    Plan(String),
+
     /// SQL feature we have not implemented yet.
     #[error("Not implemented: {0}")]
     NotImplemented(String),
