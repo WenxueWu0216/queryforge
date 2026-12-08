@@ -135,6 +135,7 @@ fn prune(plan: &LogicalPlan, required: &HashSet<Column>) -> Result<LogicalPlan> 
                 on.clone(),
             )
         }
+        LogicalPlan::Values { .. } => Ok(plan.clone()),
         LogicalPlan::TableScan {
             table_name,
             alias,

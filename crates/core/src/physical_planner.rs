@@ -22,6 +22,7 @@ use crate::physical_plan::nested_loop_join::NestedLoopJoinExec;
 use crate::physical_plan::projection::ProjectionExec;
 use crate::physical_plan::scan::{CsvExec, MemoryExec, ParquetExec};
 use crate::physical_plan::sort::{PhysicalSortExpr, SortExec, TopKExec};
+use crate::physical_plan::values::ValuesExec;
 use crate::physical_plan::ExecutionPlan;
 use crate::schema::QfSchema;
 
@@ -169,6 +170,14 @@ impl<'a> PhysicalPlanner<'a> {
                     }
                     None => Ok(scan),
                 }
+            }
+            LogicalPlan::Values { rows, schema } => {
+                let empty = QfSchema::new(vec![])?;
+                let rows = rows
+                    .iter()
+                    .map(|r| r.iter().map(|e| create_physical_expr(e, &empty)).collect())
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(ValuesExec::new(rows, schema.to_arrow())))
             }
             LogicalPlan::SubqueryAlias { input, .. } => self.create_physical_plan(input),
             LogicalPlan::Filter { input, predicate } => {

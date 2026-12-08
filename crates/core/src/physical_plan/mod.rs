@@ -18,6 +18,7 @@ pub mod nested_loop_join;
 pub mod projection;
 pub mod scan;
 pub mod sort;
+pub mod values;
 
 /// Target number of rows per batch produced by scans.
 pub const BATCH_SIZE: usize = 8192;
