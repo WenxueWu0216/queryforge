@@ -1,21 +1,25 @@
 //! SQL planner (binder): turns a sqlparser AST into a type-checked LogicalPlan.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::compute::kernels::cast_utils::Parser;
-use arrow::datatypes::{DataType, Date32Type};
+use arrow::datatypes::{DataType, Date32Type, IntervalMonthDayNano};
 use sqlparser::ast::{
-    BinaryOperator, DataType as SqlDataType, Distinct, DuplicateTreatment, Expr as SqlExpr,
-    Function, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint,
-    JoinOperator, LimitClause, ObjectName, ObjectNamePart, OrderBy, OrderByKind, OrderBySort,
-    Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias,
-    TableFactor, TableWithJoins, TypedString, UnaryOperator, Value,
+    BinaryOperator, DataType as SqlDataType, DateTimeField, Distinct, DuplicateTreatment,
+    ExactNumberInfo, Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, Interval, JoinConstraint, JoinOperator, LimitClause, ObjectName,
+    ObjectNamePart, OrderBy, OrderByKind, OrderBySort, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
+    TrimWhereField, TypedString, UnaryOperator, Value,
 };
 
 use crate::catalog::Catalog;
 use crate::error::{QfError, Result};
-use crate::expr::{AggregateFunc, Column, Expr, Operator, ScalarValue};
+use crate::expr::{
+    parse_decimal, AggregateFunc, Column, DateField, Expr, Operator, ScalarFunc, ScalarValue,
+};
 use crate::logical_plan::{JoinType, LogicalPlan, SortExpr};
 use crate::schema::QfSchema;
 use crate::sql::parse_sql;
@@ -25,6 +29,9 @@ pub struct SqlToRel<'a> {
     catalog: &'a dyn Catalog,
     /// Schemas of enclosing queries, innermost last; used to resolve correlated columns.
     outer_scopes: RefCell<Vec<QfSchema>>,
+    /// Common table expressions in scope, innermost `WITH` last. CTEs are inlined:
+    /// each reference plans the CTE's query again as a subquery.
+    ctes: RefCell<Vec<HashMap<String, LogicalPlan>>>,
 }
 
 /// Where an ORDER BY key comes from.
@@ -47,6 +54,7 @@ impl<'a> SqlToRel<'a> {
         Self {
             catalog,
             outer_scopes: RefCell::new(Vec::new()),
+            ctes: RefCell::new(Vec::new()),
         }
     }
 
@@ -117,10 +125,43 @@ impl<'a> SqlToRel<'a> {
         }
     }
 
-    fn query_to_plan(&self, query: Query) -> Result<LogicalPlan> {
-        if query.with.is_some() {
-            return Err(not_impl("WITH (common table expressions)"));
+    fn query_to_plan(&self, mut query: Query) -> Result<LogicalPlan> {
+        let Some(with) = query.with.take() else {
+            return self.query_body_to_plan(query);
+        };
+        if with.recursive {
+            return Err(not_impl("WITH RECURSIVE"));
         }
+        self.ctes.borrow_mut().push(HashMap::new());
+        let result = (|| {
+            for cte in with.cte_tables {
+                let name = normalize_ident(&cte.alias.name);
+                let plan = self.query_to_plan(*cte.query)?;
+                let plan = apply_column_aliases(plan, &cte.alias)?;
+                let mut scopes = self.ctes.borrow_mut();
+                let scope = scopes.last_mut().expect("pushed above");
+                if scope.insert(name.clone(), plan).is_some() {
+                    return Err(plan_err(format!(
+                        "WITH query name {name} specified more than once"
+                    )));
+                }
+            }
+            self.query_body_to_plan(query)
+        })();
+        self.ctes.borrow_mut().pop();
+        result
+    }
+
+    /// The plan of CTE `name` if one is in scope (innermost first).
+    fn lookup_cte(&self, name: &str) -> Option<LogicalPlan> {
+        self.ctes
+            .borrow()
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
+    fn query_body_to_plan(&self, query: Query) -> Result<LogicalPlan> {
         if query.fetch.is_some() {
             return Err(not_impl("FETCH FIRST"));
         }
@@ -159,7 +200,7 @@ impl<'a> SqlToRel<'a> {
                 }
                 exprs
                     .into_iter()
-                    .map(|e| self.sql_to_expr(e, &from_schema))
+                    .map(|e| self.group_by_expr(e, &from_schema, &select_exprs))
                     .collect::<Result<Vec<_>>>()?
             }
             GroupByExpr::All(_) => return Err(not_impl("GROUP BY ALL")),
@@ -253,6 +294,35 @@ impl<'a> SqlToRel<'a> {
         Ok(plan)
     }
 
+    /// A GROUP BY item: an expression over the FROM scope, a position in the SELECT list
+    /// (`GROUP BY 1`), or the alias of a SELECT item. Input columns win over aliases.
+    fn group_by_expr(&self, e: SqlExpr, scope: &QfSchema, select_exprs: &[Expr]) -> Result<Expr> {
+        if let Some(n) = literal_usize(&e) {
+            return match select_exprs.get(n.wrapping_sub(1)) {
+                Some(expr) => Ok(expr.unalias().clone()),
+                None => Err(plan_err(format!("GROUP BY position {n} is out of range"))),
+            };
+        }
+        let alias = match &e {
+            SqlExpr::Identifier(id) => Some(normalize_ident(id)),
+            _ => None,
+        };
+        match self.sql_to_expr(e, scope) {
+            Ok(expr) => Ok(expr),
+            Err(err) => {
+                let aliased = alias.and_then(|a| {
+                    select_exprs
+                        .iter()
+                        .find(|s| matches!(s, Expr::Alias(_, name) if *name == a))
+                });
+                match aliased {
+                    Some(s) if !s.contains_aggregate() => Ok(s.unalias().clone()),
+                    _ => Err(err),
+                }
+            }
+        }
+    }
+
     fn plan_from(&self, from: Vec<TableWithJoins>) -> Result<LogicalPlan> {
         let mut items = from.into_iter();
         let first = items
@@ -304,6 +374,13 @@ impl<'a> SqlToRel<'a> {
                     return Err(not_impl("table functions"));
                 }
                 let table = object_name_to_string(&name)?;
+                if let Some(cte) = self.lookup_cte(&table) {
+                    let (qualifier, cte) = match alias {
+                        Some(a) => (normalize_ident(&a.name), apply_column_aliases(cte, &a)?),
+                        None => (table, cte),
+                    };
+                    return LogicalPlan::subquery_alias(cte, &qualifier);
+                }
                 let source_schema = self.catalog.table_schema(&table)?;
                 let alias = alias.map(table_alias).transpose()?;
                 LogicalPlan::scan(&table, alias.as_deref(), source_schema)
@@ -319,7 +396,10 @@ impl<'a> SqlToRel<'a> {
                 }
                 let plan = self.query_to_plan(*subquery)?;
                 match alias {
-                    Some(a) => LogicalPlan::subquery_alias(plan, &table_alias(a)?),
+                    Some(a) => {
+                        let plan = apply_column_aliases(plan, &a)?;
+                        LogicalPlan::subquery_alias(plan, &normalize_ident(&a.name))
+                    }
                     None => Ok(plan),
                 }
             }
@@ -445,11 +525,96 @@ impl<'a> SqlToRel<'a> {
             SqlExpr::Value(v) => Ok(Expr::Literal(sql_value_to_scalar(v.value)?)),
             SqlExpr::TypedString(ts) => Ok(Expr::Literal(typed_string_to_scalar(ts)?)),
             SqlExpr::Nested(inner) => self.sql_to_expr(*inner, schema),
+            SqlExpr::BinaryOp {
+                left,
+                op: BinaryOperator::StringConcat,
+                right,
+            } => self.scalar_function(
+                ScalarFunc::Concat,
+                vec![
+                    self.sql_to_expr(*left, schema)?,
+                    self.sql_to_expr(*right, schema)?,
+                ],
+                schema,
+            ),
             SqlExpr::BinaryOp { left, op, right } => Ok(Expr::BinaryExpr {
                 left: Box::new(self.sql_to_expr(*left, schema)?),
                 op: map_binary_op(&op)?,
                 right: Box::new(self.sql_to_expr(*right, schema)?),
             }),
+            SqlExpr::Interval(interval) => Ok(Expr::Literal(interval_to_scalar(interval)?)),
+            SqlExpr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                let operand = operand.map(|o| self.sql_to_expr(*o, schema)).transpose()?;
+                let mut when_then = Vec::new();
+                for c in conditions {
+                    let mut when = self.sql_to_expr(c.condition, schema)?;
+                    if let Some(o) = &operand {
+                        when = Expr::BinaryExpr {
+                            left: Box::new(o.clone()),
+                            op: Operator::Eq,
+                            right: Box::new(when),
+                        };
+                    }
+                    when_then.push((when, self.sql_to_expr(c.result, schema)?));
+                }
+                let else_expr = else_result
+                    .map(|e| self.sql_to_expr(*e, schema).map(Box::new))
+                    .transpose()?;
+                let e = Expr::Case {
+                    when_then,
+                    else_expr,
+                };
+                e.data_type(schema)?;
+                Ok(e)
+            }
+            SqlExpr::Substring {
+                expr,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                let mut args = vec![self.sql_to_expr(*expr, schema)?];
+                args.push(match substring_from {
+                    Some(f) => self.sql_to_expr(*f, schema)?,
+                    None => Expr::Literal(ScalarValue::Int64(1)),
+                });
+                if let Some(f) = substring_for {
+                    args.push(self.sql_to_expr(*f, schema)?);
+                }
+                self.scalar_function(ScalarFunc::Substring, args, schema)
+            }
+            SqlExpr::Extract { field, expr, .. } => {
+                let field = match field {
+                    DateTimeField::Year | DateTimeField::Years => DateField::Year,
+                    DateTimeField::Month | DateTimeField::Months => DateField::Month,
+                    DateTimeField::Day | DateTimeField::Days => DateField::Day,
+                    other => return Err(not_impl(format!("EXTRACT({other})"))),
+                };
+                let arg = self.sql_to_expr(*expr, schema)?;
+                self.scalar_function(ScalarFunc::DatePart(field), vec![arg], schema)
+            }
+            SqlExpr::Trim {
+                trim_where,
+                trim_what,
+                expr,
+                trim_characters,
+            } => {
+                if trim_what.is_some() || trim_characters.is_some() {
+                    return Err(not_impl("TRIM with explicit characters"));
+                }
+                let func = match trim_where {
+                    None | Some(TrimWhereField::Both) => ScalarFunc::Trim,
+                    Some(TrimWhereField::Leading) => ScalarFunc::Ltrim,
+                    Some(TrimWhereField::Trailing) => ScalarFunc::Rtrim,
+                };
+                let arg = self.sql_to_expr(*expr, schema)?;
+                self.scalar_function(func, vec![arg], schema)
+            }
             SqlExpr::UnaryOp { op, expr } => {
                 let inner = self.sql_to_expr(*expr, schema)?;
                 match op {
@@ -543,10 +708,39 @@ impl<'a> SqlToRel<'a> {
         }
     }
 
+    /// Build a scalar function call and type-check it.
+    fn scalar_function(
+        &self,
+        func: ScalarFunc,
+        args: Vec<Expr>,
+        schema: &QfSchema,
+    ) -> Result<Expr> {
+        let e = Expr::ScalarFunction { func, args };
+        e.data_type(schema)?;
+        Ok(e)
+    }
+
     fn function_to_expr(&self, f: Function, schema: &QfSchema) -> Result<Expr> {
         let name = object_name_to_string(&f.name)?;
-        let func = AggregateFunc::from_name(&name)
-            .ok_or_else(|| not_impl(format!("scalar function {name}()")))?;
+        let Some(func) = AggregateFunc::from_name(&name) else {
+            let func = ScalarFunc::from_name(&name)
+                .ok_or_else(|| not_impl(format!("scalar function {name}()")))?;
+            if f.over.is_some() || f.filter.is_some() {
+                return Err(not_impl("window functions / FILTER"));
+            }
+            let FunctionArguments::List(list) = f.args else {
+                return Err(plan_err(format!("{name}() requires an argument list")));
+            };
+            let args = list
+                .args
+                .into_iter()
+                .map(|arg| match arg {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => self.sql_to_expr(e, schema),
+                    other => Err(not_impl(format!("function argument: {other}"))),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return self.scalar_function(func, args, schema);
+        };
         if f.over.is_some() || f.filter.is_some() || !f.within_group.is_empty() {
             return Err(not_impl("window functions / FILTER / WITHIN GROUP"));
         }
@@ -697,6 +891,9 @@ fn sql_value_to_scalar(v: Value) -> Result<ScalarValue> {
         Value::Number(s, _) => {
             if let Ok(i) = s.parse::<i64>() {
                 Ok(ScalarValue::Int64(i))
+            } else if let Some((v, p, scale)) = parse_decimal(&s) {
+                // Exact numeric literals are DECIMAL, so `0.06 + 0.01` is exactly 0.07.
+                Ok(ScalarValue::Decimal128(v, p, scale))
             } else {
                 s.parse::<f64>()
                     .map(ScalarValue::Float64)
@@ -751,11 +948,15 @@ fn convert_data_type(t: &SqlDataType) -> Result<DataType> {
         | SqlDataType::BigInt(_)
         | SqlDataType::Int64 => DataType::Int64,
         SqlDataType::Double(_)
+        | SqlDataType::DoublePrecision
         | SqlDataType::Float(_)
         | SqlDataType::Real
-        | SqlDataType::Float64
-        | SqlDataType::Decimal(_)
-        | SqlDataType::Numeric(_) => DataType::Float64,
+        | SqlDataType::Float64 => DataType::Float64,
+        SqlDataType::Decimal(info) | SqlDataType::Numeric(info) => match info {
+            ExactNumberInfo::None => DataType::Decimal128(18, 3),
+            ExactNumberInfo::Precision(p) => decimal_type(*p, 0)?,
+            ExactNumberInfo::PrecisionAndScale(p, s) => decimal_type(*p, *s)?,
+        },
         SqlDataType::Varchar(_)
         | SqlDataType::Char(_)
         | SqlDataType::Text
@@ -764,6 +965,102 @@ fn convert_data_type(t: &SqlDataType) -> Result<DataType> {
         SqlDataType::Date => DataType::Date32,
         other => return Err(not_impl(format!("data type {other}"))),
     })
+}
+
+fn decimal_type(precision: u64, scale: i64) -> Result<DataType> {
+    if precision == 0 || precision > 38 || scale < 0 || scale as u64 > precision {
+        return Err(plan_err(format!("invalid DECIMAL({precision}, {scale})")));
+    }
+    Ok(DataType::Decimal128(precision as u8, scale as i8))
+}
+
+/// Rename the output columns of a derived table or CTE: `(...) AS t(a, b)`.
+fn apply_column_aliases(plan: LogicalPlan, alias: &TableAlias) -> Result<LogicalPlan> {
+    if alias.columns.is_empty() {
+        return Ok(plan);
+    }
+    let n = plan.schema().len();
+    if alias.columns.len() > n {
+        return Err(plan_err(format!(
+            "{} has {n} columns but {} column aliases were given",
+            alias.name,
+            alias.columns.len()
+        )));
+    }
+    let exprs = plan
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let e = Expr::Column(f.column());
+            match alias.columns.get(i) {
+                Some(c) => e.alias(&normalize_ident(&c.name)),
+                None => e,
+            }
+        })
+        .collect();
+    LogicalPlan::projection(plan, exprs)
+}
+
+/// `INTERVAL '3' MONTH`, `INTERVAL '90 days'`, `INTERVAL '1 year 2 months'`.
+fn interval_to_scalar(interval: Interval) -> Result<ScalarValue> {
+    let text = match *interval.value {
+        SqlExpr::Value(v) => match v.value {
+            Value::SingleQuotedString(s) | Value::Number(s, _) => s,
+            other => return Err(plan_err(format!("invalid interval value {other}"))),
+        },
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match *expr {
+            SqlExpr::Value(v) => match v.value {
+                Value::Number(s, _) => format!("-{s}"),
+                other => return Err(plan_err(format!("invalid interval value {other}"))),
+            },
+            other => return Err(plan_err(format!("invalid interval value {other}"))),
+        },
+        other => return Err(not_impl(format!("interval value {other}"))),
+    };
+    if interval.last_field.is_some() {
+        return Err(not_impl("interval ranges such as YEAR TO MONTH"));
+    }
+    let mut total = IntervalMonthDayNano::new(0, 0, 0);
+    let mut add = |amount: &str, unit: &str| -> Result<()> {
+        let n: i64 = amount
+            .trim()
+            .parse()
+            .map_err(|_| plan_err(format!("invalid interval amount '{amount}'")))?;
+        let too_big = || plan_err(format!("interval '{text}' is out of range"));
+        let to_i32 = |v: i64| i32::try_from(v).map_err(|_| too_big());
+        match unit.trim_end_matches('s') {
+            "year" => total.months += to_i32(n * 12)?,
+            "month" => total.months += to_i32(n)?,
+            "week" => total.days += to_i32(n * 7)?,
+            "day" => total.days += to_i32(n)?,
+            "hour" => total.nanoseconds += n * 3_600_000_000_000,
+            "minute" => total.nanoseconds += n * 60_000_000_000,
+            "second" => total.nanoseconds += n * 1_000_000_000,
+            other => return Err(not_impl(format!("interval unit {other}"))),
+        }
+        Ok(())
+    };
+    match interval.leading_field {
+        Some(field) => {
+            let unit = field.to_string().to_lowercase();
+            add(&text, &unit)?;
+        }
+        None => {
+            let words: Vec<&str> = text.split_whitespace().collect();
+            if words.is_empty() || !words.len().is_multiple_of(2) {
+                return Err(plan_err(format!("invalid interval '{text}'")));
+            }
+            for pair in words.chunks(2) {
+                add(pair[0], &pair[1].to_lowercase())?;
+            }
+        }
+    }
+    Ok(ScalarValue::Interval(total))
 }
 
 fn not_impl(msg: impl Into<String>) -> QfError {
