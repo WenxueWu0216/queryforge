@@ -19,6 +19,17 @@ SQL ──parse──> AST ──bind──> LogicalPlan ──plan──> Execu
 | 3 | Hash join (inner/outer/semi/anti), nested-loop join, hash aggregate, sort, top-k | done |
 | 4 | Rule optimizer: subquery decorrelation, constant folding, predicate & projection pushdown, EXPLAIN | done |
 | 5 | Column statistics (HyperLogLog NDV), cardinality estimation, DP join reordering, build-side selection | done |
+| 6 | DECIMAL, DATE/INTERVAL, CASE, string functions, CTEs; all 22 TPC-H queries verified against DuckDB; EXPLAIN ANALYZE | done |
+
+## TPC-H
+
+All 22 TPC-H queries run and return the same results as DuckDB at SF1 and SF0.01 (CI checks SF0.01).
+At SF1, single-threaded QueryForge takes 5.0 s for the 22 queries against 10.7 s for pandas and 1.8 s / 0.7 s
+for DuckDB with 1 / 4 threads. Per-query numbers and how to reproduce them are in
+[benchmarks/tpch/results-sf1.md](benchmarks/tpch/results-sf1.md).
+
+`EXPLAIN ANALYZE <query>` runs the query and prints each operator with the optimizer's row estimate,
+the actual row and batch counts, and inclusive and self time.
 
 ## Layout
 
