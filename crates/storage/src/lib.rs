@@ -7,9 +7,12 @@
 //! open snapshot can see. Reads at timestamp `ts` see the newest version `<= ts`, which is
 //! what multi-version concurrency control (`txn`) is built on.
 
+pub mod bloom;
 pub mod codec;
 pub mod error;
 pub mod failpoint;
+pub mod memtable;
+pub mod sstable;
 pub mod types;
 pub mod wal;
 
