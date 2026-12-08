@@ -9,12 +9,16 @@
 
 pub mod bloom;
 pub mod codec;
+pub mod db;
 pub mod error;
 pub mod failpoint;
+pub mod manifest;
 pub mod memtable;
+pub mod merge;
 pub mod sstable;
 pub mod types;
 pub mod wal;
 
+pub use db::{Db, DbStats, Options, Snapshot};
 pub use error::{Result, StorageError};
 pub use types::{Entry, Timestamp, Value};
