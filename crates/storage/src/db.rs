@@ -390,6 +390,11 @@ impl Db {
         self.snapshot().get(key)
     }
 
+    /// Start a transaction that reads a snapshot of everything committed so far.
+    pub fn begin(&self) -> crate::txn::Transaction {
+        crate::txn::Transaction::new(self.inner.clone())
+    }
+
     /// A read view of everything committed so far.
     pub fn snapshot(&self) -> Snapshot {
         Inner::snapshot(&self.inner)
