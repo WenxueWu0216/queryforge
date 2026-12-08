@@ -469,7 +469,10 @@ impl LogicalPlan {
                 None => format!("Limit: skip={skip}, fetch=None"),
             },
             LogicalPlan::Values { rows, .. } => {
-                let rows: Vec<String> = rows.iter().map(|r| format!("({})", join_exprs(r))).collect();
+                let rows: Vec<String> = rows
+                    .iter()
+                    .map(|r| format!("({})", join_exprs(r)))
+                    .collect();
                 format!("Values: {}", rows.join(", "))
             }
         }

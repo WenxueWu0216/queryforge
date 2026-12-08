@@ -10,10 +10,12 @@ parquet.workspace = true
 sqlparser.workspace = true
 thiserror.workspace = true
 hashbrown.workspace = true
+queryforge-storage.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
 criterion.workspace = true
+tempfile.workspace = true
 
 [[bench]]
 name = "tpch"

@@ -8,6 +8,8 @@ use arrow::compute::SortOptions;
 
 use crate::catalog::{Catalog, TableSource};
 use crate::cost::CardinalityEstimator;
+use crate::database::scan::StorageScanExec;
+use crate::database::ReadView;
 use crate::error::{QfError, Result};
 pub use crate::expr::{conjunction, refers_only_to};
 use crate::expr::{split_conjunction, Expr, Operator};
@@ -75,6 +77,8 @@ struct HashJoinPlan<'p> {
 /// Turns logical plans into physical plans.
 pub struct PhysicalPlanner<'a> {
     catalog: &'a dyn Catalog,
+    /// What scans of stored tables read; a fresh snapshot per scan if unset.
+    read_view: Option<Arc<dyn ReadView>>,
     /// When set, the estimated row count of each logical node is recorded for the
     /// operator that implements it (keyed by operator address), for EXPLAIN ANALYZE.
     estimates: Option<RefCell<HashMap<usize, f64>>>,
@@ -84,14 +88,22 @@ impl<'a> PhysicalPlanner<'a> {
     pub fn new(catalog: &'a dyn Catalog) -> Self {
         Self {
             catalog,
+            read_view: None,
             estimates: None,
         }
+    }
+
+    /// Read stored tables through `view` (one snapshot or transaction for the statement).
+    pub fn with_read_view(mut self, view: Option<Arc<dyn ReadView>>) -> Self {
+        self.read_view = view;
+        self
     }
 
     /// A planner that also records row estimates (see `take_estimates`).
     pub fn with_estimates(catalog: &'a dyn Catalog) -> Self {
         Self {
             catalog,
+            read_view: None,
             estimates: Some(RefCell::new(HashMap::new())),
         }
     }
@@ -150,6 +162,15 @@ impl<'a> PhysicalPlanner<'a> {
                     )),
                     TableSource::Parquet { path } => Arc::new(ParquetExec::new(
                         path.clone(),
+                        source_schema.clone(),
+                        projection.clone(),
+                        out_schema,
+                    )),
+                    TableSource::Storage(t) => Arc::new(StorageScanExec::new(
+                        t.clone(),
+                        self.read_view
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(t.db.snapshot())),
                         source_schema.clone(),
                         projection.clone(),
                         out_schema,

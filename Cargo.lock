@@ -991,8 +991,10 @@ dependencies = [
  "criterion",
  "hashbrown 0.17.1",
  "parquet",
+ "queryforge-storage",
  "rusqlite",
  "sqlparser",
+ "tempfile",
  "thiserror",
 ]
 

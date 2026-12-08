@@ -10,6 +10,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
+use crate::database::{Database, StorageTable};
 use crate::error::{QfError, Result};
 use crate::statistics::{compute_statistics, TableStatistics};
 use crate::types::canonical_type;
@@ -37,6 +38,8 @@ pub enum TableSource {
     },
     /// A Parquet file.
     Parquet { path: PathBuf },
+    /// A table stored in the LSM key-value engine.
+    Storage(Arc<StorageTable>),
 }
 
 /// A registered table.
@@ -75,12 +78,23 @@ pub trait Catalog: Send + Sync {
 #[derive(Debug, Default)]
 pub struct MemoryCatalog {
     tables: HashMap<String, Arc<TableEntry>>,
+    /// Stored tables, looked up before the registered ones.
+    database: Option<Arc<Database>>,
 }
 
 impl MemoryCatalog {
     /// Create an empty catalog.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Make the tables of `database` visible through this catalog.
+    pub fn attach_database(&mut self, database: Arc<Database>) {
+        self.database = Some(database);
+    }
+
+    pub fn database(&self) -> Option<&Arc<Database>> {
+        self.database.as_ref()
     }
 
     /// Register (or replace) a table entry.
@@ -206,9 +220,12 @@ impl MemoryCatalog {
         Ok(())
     }
 
-    /// Names of all registered tables, sorted.
+    /// Names of all registered and stored tables, sorted.
     pub fn table_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.tables.keys().cloned().collect();
+        if let Some(db) = &self.database {
+            names.extend(db.table_names());
+        }
         names.sort();
         names
     }
@@ -216,6 +233,9 @@ impl MemoryCatalog {
 
 impl Catalog for MemoryCatalog {
     fn table(&self, name: &str) -> Result<Arc<TableEntry>> {
+        if let Some(entry) = self.database.as_ref().and_then(|db| db.table(name)) {
+            return Ok(entry);
+        }
         self.tables.get(name).cloned().ok_or_else(|| {
             QfError::Plan(format!(
                 "table '{name}' not found; known tables: {:?}",

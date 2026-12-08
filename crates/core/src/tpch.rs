@@ -72,6 +72,16 @@ pub fn load_into_memory(catalog: &mut MemoryCatalog, table: &str) -> Result<()> 
             );
             collect(&scan)?
         }
+        TableSource::Storage(t) => {
+            let scan = crate::database::scan::StorageScanExec::new(
+                t.clone(),
+                Arc::new(t.db.snapshot()),
+                entry.schema.clone(),
+                None,
+                entry.schema.clone(),
+            );
+            collect(&scan)?
+        }
         TableSource::Csv { .. } => {
             return Err(QfError::NotImplemented(
                 "loading CSV tables into memory".into(),

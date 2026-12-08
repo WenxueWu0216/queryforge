@@ -17,6 +17,10 @@ pub enum QfError {
     #[error("Parquet error: {0}")]
     Parquet(#[from] parquet::errors::ParquetError),
 
+    /// Error from the storage engine (IO, corruption, write conflict, ...).
+    #[error("{0}")]
+    Storage(#[from] queryforge_storage::StorageError),
+
     /// File system / IO error.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),

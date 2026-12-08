@@ -22,8 +22,8 @@ use crate::expr::{
 };
 use crate::logical_plan::{JoinType, LogicalPlan, SortExpr};
 use crate::schema::{QfField, QfSchema};
-use crate::types::common_type;
 use crate::sql::parse_sql;
+use crate::types::common_type;
 
 /// Converts SQL into logical plans, resolving names against a catalog.
 pub struct SqlToRel<'a> {
@@ -894,7 +894,7 @@ fn literal_usize(e: &SqlExpr) -> Option<usize> {
 }
 
 /// Unquoted identifiers are case-insensitive (folded to lowercase); quoted ones are kept as-is.
-fn normalize_ident(id: &Ident) -> String {
+pub(crate) fn normalize_ident(id: &Ident) -> String {
     match id.quote_style {
         Some(_) => id.value.clone(),
         None => id.value.to_lowercase(),
@@ -908,7 +908,7 @@ fn join_idents(ids: &[Ident]) -> String {
         .join(".")
 }
 
-fn object_name_to_string(name: &ObjectName) -> Result<String> {
+pub(crate) fn object_name_to_string(name: &ObjectName) -> Result<String> {
     let parts = name
         .0
         .iter()
@@ -984,8 +984,8 @@ fn map_binary_op(op: &BinaryOperator) -> Result<Operator> {
     })
 }
 
-/// SQL type -> Arrow type. DECIMAL is mapped to Float64 for now (a deliberate simplification).
-fn convert_data_type(t: &SqlDataType) -> Result<DataType> {
+/// SQL type -> Arrow type.
+pub(crate) fn convert_data_type(t: &SqlDataType) -> Result<DataType> {
     Ok(match t {
         SqlDataType::Int(_)
         | SqlDataType::Integer(_)

@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod context;
 pub mod cost;
+pub mod database;
 pub mod error;
 pub mod expr;
 pub mod functions;

@@ -9,8 +9,11 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use sqlparser::ast::Statement;
 
-use crate::catalog::MemoryCatalog;
+use queryforge_storage::{Options, Value};
+
+use crate::catalog::{Catalog, MemoryCatalog};
 use crate::cost::{display_with_estimates, CardinalityEstimator};
+use crate::database::{Database, ReadView};
 use crate::error::Result;
 use crate::logical_plan::LogicalPlan;
 use crate::optimizer::{Optimizer, OptimizerContext};
@@ -18,7 +21,7 @@ use crate::physical_plan::analyze::{display_analyzed, instrument};
 use crate::physical_plan::{collect, display_plan, ExecutionPlan};
 use crate::physical_planner::PhysicalPlanner;
 use crate::planner::SqlToRel;
-use crate::sql::parse_sql;
+use crate::sql::{parse_sql, parse_statements};
 
 /// Holds the catalog and runs queries against it.
 #[derive(Debug, Default)]
@@ -40,6 +43,74 @@ impl SessionContext {
             catalog,
             ..Self::default()
         }
+    }
+
+    /// Context over the database in `path` (created if missing), recovering it from its
+    /// write-ahead log if it was not closed cleanly.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_options(path, Options::default())
+    }
+
+    pub fn open_with_options(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        let mut ctx = Self::new();
+        ctx.attach_database(path, options)?;
+        Ok(ctx)
+    }
+
+    /// Store tables in the database in `path`; registered files stay available.
+    pub fn attach_database(&mut self, path: impl AsRef<Path>, options: Options) -> Result<()> {
+        let db = Arc::new(Database::open(path, options)?);
+        self.catalog.attach_database(db);
+        Ok(())
+    }
+
+    pub fn database(&self) -> Option<&Arc<Database>> {
+        self.catalog.database()
+    }
+
+    /// The view queries read stored tables through: a snapshot of the latest commit.
+    pub(crate) fn read_view(&self) -> Option<Arc<dyn ReadView>> {
+        self.database()
+            .map(|db| Arc::new(db.kv().snapshot()) as Arc<dyn ReadView>)
+    }
+
+    /// Commit a batch of writes produced by one statement.
+    pub(crate) fn apply_writes(&self, ops: Vec<(Vec<u8>, Value)>, tables: &[&str]) -> Result<()> {
+        let db = self
+            .database()
+            .ok_or_else(|| crate::QfError::Internal("no database".into()))?;
+        db.kv().write(ops)?;
+        for t in tables {
+            db.invalidate_statistics(t);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_no_transaction(&self, _what: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Plan, optimize and run a query statement against `catalog`.
+    pub(crate) fn run_statement_plan(
+        &self,
+        catalog: &dyn Catalog,
+        statement: Statement,
+    ) -> Result<Vec<RecordBatch>> {
+        let logical = SqlToRel::new(catalog).statement_to_plan(statement)?;
+        let optimized = if self.disable_optimizer {
+            logical
+        } else {
+            self.optimizer.optimize(
+                &logical,
+                &OptimizerContext {
+                    catalog: Some(catalog),
+                },
+            )?
+        };
+        let physical = PhysicalPlanner::new(catalog)
+            .with_read_view(self.read_view())
+            .create_physical_plan(&optimized)?;
+        collect(physical.as_ref())
     }
 
     /// Turn the logical optimizer on or off (useful for comparing plans and results).
@@ -102,30 +173,49 @@ impl SessionContext {
         PhysicalPlanner::new(&self.catalog).create_physical_plan(plan)
     }
 
-    /// Plan, optimize and run a query, returning all result batches.
-    /// `EXPLAIN [VERBOSE] <query>` returns the plans as a two-column table.
+    /// Run one or more `;`-separated statements and return the result of the last one.
+    /// Queries return their rows, `EXPLAIN [VERBOSE]` the plans as a two-column table,
+    /// and DDL / DML statements a one-row `count` (rows inserted, updated or deleted).
     pub fn sql(&self, sql: &str) -> Result<Vec<RecordBatch>> {
-        if let Statement::Explain {
-            statement,
-            verbose,
-            analyze,
-            ..
-        } = parse_sql(sql)?
-        {
-            let rows = if analyze {
-                let (plan, elapsed_ms) = self.analyze_statement(*statement)?;
-                vec![
-                    ("analyzed_plan".to_string(), plan),
-                    ("total_time".to_string(), format!("{elapsed_ms:.2}ms")),
-                ]
-            } else {
-                self.explain_statement(*statement, verbose)?
-            };
-            return explain_batch(rows);
+        let mut result = Vec::new();
+        for statement in parse_statements(sql)? {
+            result = self.execute(statement)?;
         }
-        let logical = self.optimize(&self.create_logical_plan(sql)?)?;
-        let physical = self.create_physical_plan(&logical)?;
-        collect(physical.as_ref())
+        Ok(result)
+    }
+
+    /// Run one parsed statement.
+    pub fn execute(&self, statement: Statement) -> Result<Vec<RecordBatch>> {
+        match statement {
+            Statement::Explain {
+                statement,
+                verbose,
+                analyze,
+                ..
+            } => {
+                let rows = if analyze {
+                    let (plan, elapsed_ms) = self.analyze_statement(*statement)?;
+                    vec![
+                        ("analyzed_plan".to_string(), plan),
+                        ("total_time".to_string(), format!("{elapsed_ms:.2}ms")),
+                    ]
+                } else {
+                    self.explain_statement(*statement, verbose)?
+                };
+                explain_batch(rows)
+            }
+            Statement::CreateTable(ct) => self.create_table(ct),
+            Statement::Drop {
+                object_type,
+                if_exists,
+                names,
+                ..
+            } => self.drop_tables(object_type, if_exists, &names),
+            Statement::Insert(ins) => self.insert(ins),
+            Statement::Update(upd) => self.update(upd),
+            Statement::Delete(del) => self.delete(del),
+            other => self.run_statement_plan(&self.catalog, other),
+        }
     }
 
     fn explain_statement(
@@ -164,7 +254,8 @@ impl SessionContext {
         let start = Instant::now();
         let logical = SqlToRel::new(&self.catalog).statement_to_plan(statement)?;
         let optimized = self.optimize(&logical)?;
-        let planner = PhysicalPlanner::with_estimates(&self.catalog);
+        let planner =
+            PhysicalPlanner::with_estimates(&self.catalog).with_read_view(self.read_view());
         let physical = planner.create_physical_plan(&optimized)?;
         let instrumented = instrument(&physical, &planner.take_estimates())?;
         let planning_ms = start.elapsed().as_secs_f64() * 1e3;
