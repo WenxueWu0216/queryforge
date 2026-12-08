@@ -15,6 +15,7 @@ pub mod planner;
 pub mod schema;
 pub mod sql;
 pub mod statistics;
+pub mod tpch;
 pub mod types;
 
 pub use context::SessionContext;
