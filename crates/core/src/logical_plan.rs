@@ -121,6 +121,11 @@ pub enum LogicalPlan {
         skip: usize,
         fetch: Option<usize>,
     },
+    /// Literal rows: `VALUES (...), (...)`, or one empty row for `SELECT` without `FROM`.
+    Values {
+        rows: Vec<Vec<Expr>>,
+        schema: Arc<QfSchema>,
+    },
 }
 
 fn check_boolean(expr: &Expr, schema: &QfSchema, what: &str) -> Result<()> {
@@ -268,6 +273,21 @@ impl LogicalPlan {
         })
     }
 
+    /// Literal rows. Every row must have one expression per field of `schema`.
+    pub fn values(rows: Vec<Vec<Expr>>, schema: QfSchema) -> Result<Self> {
+        if let Some(r) = rows.iter().find(|r| r.len() != schema.fields().len()) {
+            return Err(QfError::Plan(format!(
+                "VALUES row has {} columns, expected {}",
+                r.len(),
+                schema.fields().len()
+            )));
+        }
+        Ok(LogicalPlan::Values {
+            rows,
+            schema: Arc::new(schema),
+        })
+    }
+
     /// Limit / offset.
     pub fn limit(input: LogicalPlan, skip: usize, fetch: Option<usize>) -> Self {
         LogicalPlan::Limit {
@@ -281,6 +301,7 @@ impl LogicalPlan {
     pub fn schema(&self) -> &QfSchema {
         match self {
             LogicalPlan::TableScan { schema, .. }
+            | LogicalPlan::Values { schema, .. }
             | LogicalPlan::SubqueryAlias { schema, .. }
             | LogicalPlan::Projection { schema, .. }
             | LogicalPlan::Join { schema, .. }
@@ -294,7 +315,7 @@ impl LogicalPlan {
     /// Child plans, left to right.
     pub fn inputs(&self) -> Vec<&LogicalPlan> {
         match self {
-            LogicalPlan::TableScan { .. } => vec![],
+            LogicalPlan::TableScan { .. } | LogicalPlan::Values { .. } => vec![],
             LogicalPlan::Join { left, right, .. } => vec![left.as_ref(), right.as_ref()],
             LogicalPlan::SubqueryAlias { input, .. }
             | LogicalPlan::Filter { input, .. }
@@ -319,6 +340,7 @@ impl LogicalPlan {
             } => group_expr.iter().chain(aggr_expr.iter()).collect(),
             LogicalPlan::Sort { exprs, .. } => exprs.iter().map(|s| &s.expr).collect(),
             LogicalPlan::SubqueryAlias { .. } | LogicalPlan::Limit { .. } => vec![],
+            LogicalPlan::Values { rows, .. } => rows.iter().flatten().collect(),
         }
     }
 
@@ -334,7 +356,7 @@ impl LogicalPlan {
         }
         let mut next = || inputs.remove(0);
         match self {
-            LogicalPlan::TableScan { .. } => Ok(self.clone()),
+            LogicalPlan::TableScan { .. } | LogicalPlan::Values { .. } => Ok(self.clone()),
             LogicalPlan::SubqueryAlias { alias, .. } => LogicalPlan::subquery_alias(next(), alias),
             LogicalPlan::Filter { predicate, .. } => LogicalPlan::filter(next(), predicate.clone()),
             LogicalPlan::Projection { exprs, .. } => LogicalPlan::projection(next(), exprs.clone()),
@@ -446,6 +468,13 @@ impl LogicalPlan {
                 Some(n) => format!("Limit: skip={skip}, fetch={n}"),
                 None => format!("Limit: skip={skip}, fetch=None"),
             },
+            LogicalPlan::Values { rows, .. } => {
+                let rows: Vec<String> = rows
+                    .iter()
+                    .map(|r| format!("({})", join_exprs(r)))
+                    .collect();
+                format!("Values: {}", rows.join(", "))
+            }
         }
     }
 

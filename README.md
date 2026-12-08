@@ -20,6 +20,7 @@ SQL ──parse──> AST ──bind──> LogicalPlan ──plan──> Execu
 | 4 | Rule optimizer: subquery decorrelation, constant folding, predicate & projection pushdown, EXPLAIN | done |
 | 5 | Column statistics (HyperLogLog NDV), cardinality estimation, DP join reordering, build-side selection | done |
 | 6 | DECIMAL, DATE/INTERVAL, CASE, string functions, CTEs; all 22 TPC-H queries verified against DuckDB; EXPLAIN ANALYZE | done |
+| 7 | LSM-tree storage engine (WAL, SSTables, bloom filters, leveled compaction), CREATE/DROP TABLE, INSERT/UPDATE/DELETE, crash recovery | done |
 
 ## TPC-H
 
@@ -30,6 +31,21 @@ for DuckDB with 1 / 4 threads. Per-query numbers and how to reproduce them are i
 
 `EXPLAIN ANALYZE <query>` runs the query and prints each operator with the optimizer's row estimate,
 the actual row and batch counts, and inclusive and self time.
+
+## Storage
+
+`qf --db <dir>` (or `SessionContext::open(dir)`) stores tables in `crates/storage`, an LSM tree:
+every commit is one checksummed WAL record, fsynced before it is acknowledged, then inserted
+into a skip-list memtable; full memtables are flushed to SSTables (4 KB checksummed blocks,
+block index, bloom filter) and a background thread compacts them level by level. On open, the
+WAL is replayed, so every acknowledged write comes back after a crash. Measurements:
+[benchmarks/storage/results-sf0.1.md](benchmarks/storage/results-sf0.1.md).
+
+```
+qf --db mydb "CREATE TABLE t (id BIGINT NOT NULL, name VARCHAR, price DECIMAL(10,2))"
+qf --db mydb "INSERT INTO t VALUES (1, 'a', 9.99), (2, 'b', 5); UPDATE t SET price = price * 2 WHERE id = 2"
+qf --db mydb "SELECT * FROM t"
+```
 
 ## Layout
 
@@ -58,6 +74,16 @@ crates/
         sort.rs             full sort and bounded-memory top-k
       physical_planner.rs LogicalPlan -> ExecutionPlan
       context.rs          SessionContext: register tables, run SQL
+      database/           stored tables: catalog, row codec, scan, INSERT/UPDATE/DELETE
+  storage/                LSM-tree key-value store
+    src/
+      wal.rs              write-ahead log: [len][crc32][payload] records, fsync, torn-tail repair
+      memtable.rs         skip-list memtable of versioned entries
+      sstable.rs          immutable sorted files: checksummed blocks, index, bloom filter
+      merge.rs            k-way merge, snapshot visibility, garbage collection of old versions
+      manifest.rs         atomically replaced list of live files per level
+      db.rs               write path, flush, leveled compaction, recovery
+      failpoint.rs        crash points for fault-injection tests
   cli/                    `qf` command-line binary
 data/sample/              small TPC-H-like CSV files (scripts/gen_sample_data.py)
 ```

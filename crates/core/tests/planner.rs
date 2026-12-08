@@ -218,7 +218,7 @@ fn ambiguous_column_in_join() {
 #[test]
 fn unsupported_features_are_reported() {
     for sql in [
-        "SELECT o_orderkey FROM orders WHERE o_orderkey IN (SELECT 1)",
+        "SELECT o_orderkey FROM orders UNION SELECT o_custkey FROM orders",
         "SELECT soundex(c_name) FROM customer",
         "WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t",
     ] {

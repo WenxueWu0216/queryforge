@@ -8,6 +8,8 @@ use arrow::compute::SortOptions;
 
 use crate::catalog::{Catalog, TableSource};
 use crate::cost::CardinalityEstimator;
+use crate::database::scan::StorageScanExec;
+use crate::database::ReadView;
 use crate::error::{QfError, Result};
 pub use crate::expr::{conjunction, refers_only_to};
 use crate::expr::{split_conjunction, Expr, Operator};
@@ -22,6 +24,7 @@ use crate::physical_plan::nested_loop_join::NestedLoopJoinExec;
 use crate::physical_plan::projection::ProjectionExec;
 use crate::physical_plan::scan::{CsvExec, MemoryExec, ParquetExec};
 use crate::physical_plan::sort::{PhysicalSortExpr, SortExec, TopKExec};
+use crate::physical_plan::values::ValuesExec;
 use crate::physical_plan::ExecutionPlan;
 use crate::schema::QfSchema;
 
@@ -74,6 +77,8 @@ struct HashJoinPlan<'p> {
 /// Turns logical plans into physical plans.
 pub struct PhysicalPlanner<'a> {
     catalog: &'a dyn Catalog,
+    /// What scans of stored tables read; a fresh snapshot per scan if unset.
+    read_view: Option<Arc<dyn ReadView>>,
     /// When set, the estimated row count of each logical node is recorded for the
     /// operator that implements it (keyed by operator address), for EXPLAIN ANALYZE.
     estimates: Option<RefCell<HashMap<usize, f64>>>,
@@ -83,14 +88,22 @@ impl<'a> PhysicalPlanner<'a> {
     pub fn new(catalog: &'a dyn Catalog) -> Self {
         Self {
             catalog,
+            read_view: None,
             estimates: None,
         }
+    }
+
+    /// Read stored tables through `view` (one snapshot or transaction for the statement).
+    pub fn with_read_view(mut self, view: Option<Arc<dyn ReadView>>) -> Self {
+        self.read_view = view;
+        self
     }
 
     /// A planner that also records row estimates (see `take_estimates`).
     pub fn with_estimates(catalog: &'a dyn Catalog) -> Self {
         Self {
             catalog,
+            read_view: None,
             estimates: Some(RefCell::new(HashMap::new())),
         }
     }
@@ -153,6 +166,15 @@ impl<'a> PhysicalPlanner<'a> {
                         projection.clone(),
                         out_schema,
                     )),
+                    TableSource::Storage(t) => Arc::new(StorageScanExec::new(
+                        t.clone(),
+                        self.read_view
+                            .clone()
+                            .unwrap_or_else(|| Arc::new(t.db.snapshot())),
+                        source_schema.clone(),
+                        projection.clone(),
+                        out_schema,
+                    )),
                 };
                 if let Some(estimates) = &self.estimates {
                     if let Ok(stats) = self.catalog.statistics(table_name) {
@@ -169,6 +191,14 @@ impl<'a> PhysicalPlanner<'a> {
                     }
                     None => Ok(scan),
                 }
+            }
+            LogicalPlan::Values { rows, schema } => {
+                let empty = QfSchema::new(vec![])?;
+                let rows = rows
+                    .iter()
+                    .map(|r| r.iter().map(|e| create_physical_expr(e, &empty)).collect())
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(ValuesExec::new(rows, schema.to_arrow())))
             }
             LogicalPlan::SubqueryAlias { input, .. } => self.create_physical_plan(input),
             LogicalPlan::Filter { input, predicate } => {

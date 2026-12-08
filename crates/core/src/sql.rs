@@ -6,6 +6,11 @@ use sqlparser::parser::Parser;
 
 use crate::error::{QfError, Result};
 
+/// Parse a script of `;`-separated statements.
+pub fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
+    Ok(Parser::parse_sql(&GenericDialect {}, sql)?)
+}
+
 /// Parse exactly one SQL statement into an AST.
 pub fn parse_sql(sql: &str) -> Result<Statement> {
     let dialect = GenericDialect {};

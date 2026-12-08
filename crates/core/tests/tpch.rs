@@ -126,6 +126,36 @@ fn tpch_queries_match_duckdb() {
     );
 }
 
+/// The same queries over tables stored in the LSM engine (loaded with CREATE TABLE AS).
+#[test]
+fn tpch_queries_on_stored_tables_match_duckdb() {
+    let data = dir("QF_TPCH_DATA", "data/tpch/sf0.01");
+    let answers = dir("QF_TPCH_ANSWERS", "data/tpch/answers-sf0.01");
+    if !data.join("lineitem.parquet").exists() || !answers.is_dir() {
+        eprintln!("skipping stored-table TPC-H test: data missing");
+        return;
+    }
+    let db = tempfile::tempdir().unwrap();
+    let options = queryforge_storage::Options {
+        sync: false,
+        ..Default::default()
+    };
+    let mut ctx = SessionContext::open_with_options(db.path(), options.clone()).unwrap();
+    tpch::load_into_database(&mut ctx, &data).unwrap();
+    drop(ctx);
+    // Reopen so the queries read what was persisted.
+    let ctx = SessionContext::open_with_options(db.path(), options).unwrap();
+    let failures: Vec<String> = (1..=22)
+        .filter_map(|n| check_query(&ctx, n, &answers).err())
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of 22 queries failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// Per-query wall time on the test data (run with `--ignored --nocapture`).
 #[test]
 #[ignore]

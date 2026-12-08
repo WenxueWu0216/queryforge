@@ -142,6 +142,7 @@ fn push_down(plan: &LogicalPlan, preds: Vec<Expr>) -> Result<LogicalPlan> {
             on,
             ..
         } => push_into_join(left, right, *join_type, on.as_ref(), preds),
+        LogicalPlan::Values { .. } => wrap(plan.clone(), preds),
         LogicalPlan::TableScan {
             table_name,
             alias,

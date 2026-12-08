@@ -5,14 +5,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::compute::kernels::cast_utils::Parser;
-use arrow::datatypes::{DataType, Date32Type, IntervalMonthDayNano};
+use arrow::datatypes::{DataType, Date32Type, Field, IntervalMonthDayNano};
 use sqlparser::ast::{
     BinaryOperator, DataType as SqlDataType, DateTimeField, Distinct, DuplicateTreatment,
     ExactNumberInfo, Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, Ident, Interval, JoinConstraint, JoinOperator, LimitClause, ObjectName,
     ObjectNamePart, OrderBy, OrderByKind, OrderBySort, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins,
-    TrimWhereField, TypedString, UnaryOperator, Value,
+    TrimWhereField, TypedString, UnaryOperator, Value, Values,
 };
 
 use crate::catalog::Catalog;
@@ -21,8 +21,9 @@ use crate::expr::{
     parse_decimal, AggregateFunc, Column, DateField, Expr, Operator, ScalarFunc, ScalarValue,
 };
 use crate::logical_plan::{JoinType, LogicalPlan, SortExpr};
-use crate::schema::QfSchema;
+use crate::schema::{QfField, QfSchema};
 use crate::sql::parse_sql;
+use crate::types::common_type;
 
 /// Converts SQL into logical plans, resolving names against a catalog.
 pub struct SqlToRel<'a> {
@@ -167,6 +168,13 @@ impl<'a> SqlToRel<'a> {
         }
         let select = match *query.body {
             SetExpr::Select(select) => *select,
+            SetExpr::Values(values) => {
+                if query.order_by.is_some() {
+                    return Err(not_impl("ORDER BY on VALUES"));
+                }
+                let plan = self.values_to_plan(values)?;
+                return plan_limit(plan, query.limit_clause);
+            }
             other => return Err(not_impl(format!("set expression: {other}"))),
         };
         let plan = self.select_to_plan(select, query.order_by)?;
@@ -325,15 +333,51 @@ impl<'a> SqlToRel<'a> {
 
     fn plan_from(&self, from: Vec<TableWithJoins>) -> Result<LogicalPlan> {
         let mut items = from.into_iter();
-        let first = items
-            .next()
-            .ok_or_else(|| not_impl("SELECT without FROM"))?;
+        let Some(first) = items.next() else {
+            // SELECT without FROM: one row with no columns.
+            return LogicalPlan::values(vec![vec![]], QfSchema::new(vec![])?);
+        };
         let mut plan = self.plan_table_with_joins(first)?;
         for item in items {
             let right = self.plan_table_with_joins(item)?;
             plan = LogicalPlan::join(plan, right, JoinType::Inner, None)?;
         }
         Ok(plan)
+    }
+
+    /// `VALUES (...), (...)`: columns are named column1, column2, ... and get the common
+    /// type of their values.
+    pub(crate) fn values_to_plan(&self, values: Values) -> Result<LogicalPlan> {
+        let empty = QfSchema::new(vec![])?;
+        let rows = values
+            .rows
+            .into_iter()
+            .map(|row| {
+                row.content
+                    .into_iter()
+                    .map(|e| self.sql_to_expr(e, &empty))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let width = rows.first().map_or(0, Vec::len);
+        let mut fields = Vec::with_capacity(width);
+        for i in 0..width {
+            let mut t = DataType::Null;
+            for row in &rows {
+                let et = row
+                    .get(i)
+                    .ok_or_else(|| plan_err("all VALUES rows must have the same length"))?
+                    .data_type(&empty)?;
+                t = common_type(&t, &et).ok_or_else(|| {
+                    plan_err(format!("VALUES column {} mixes {t} and {et}", i + 1))
+                })?;
+            }
+            fields.push(QfField::new(
+                None,
+                Field::new(format!("column{}", i + 1), t, true),
+            ));
+        }
+        LogicalPlan::values(rows, QfSchema::new(fields)?)
     }
 
     fn plan_table_with_joins(&self, twj: TableWithJoins) -> Result<LogicalPlan> {
@@ -850,7 +894,7 @@ fn literal_usize(e: &SqlExpr) -> Option<usize> {
 }
 
 /// Unquoted identifiers are case-insensitive (folded to lowercase); quoted ones are kept as-is.
-fn normalize_ident(id: &Ident) -> String {
+pub(crate) fn normalize_ident(id: &Ident) -> String {
     match id.quote_style {
         Some(_) => id.value.clone(),
         None => id.value.to_lowercase(),
@@ -864,7 +908,7 @@ fn join_idents(ids: &[Ident]) -> String {
         .join(".")
 }
 
-fn object_name_to_string(name: &ObjectName) -> Result<String> {
+pub(crate) fn object_name_to_string(name: &ObjectName) -> Result<String> {
     let parts = name
         .0
         .iter()
@@ -940,8 +984,8 @@ fn map_binary_op(op: &BinaryOperator) -> Result<Operator> {
     })
 }
 
-/// SQL type -> Arrow type. DECIMAL is mapped to Float64 for now (a deliberate simplification).
-fn convert_data_type(t: &SqlDataType) -> Result<DataType> {
+/// SQL type -> Arrow type.
+pub(crate) fn convert_data_type(t: &SqlDataType) -> Result<DataType> {
     Ok(match t {
         SqlDataType::Int(_)
         | SqlDataType::Integer(_)

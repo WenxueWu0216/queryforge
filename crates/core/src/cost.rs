@@ -244,6 +244,10 @@ impl<'a> CardinalityEstimator<'a> {
 
     pub fn estimate(&self, plan: &LogicalPlan) -> Result<Estimate> {
         Ok(match plan {
+            LogicalPlan::Values { rows, .. } => Estimate {
+                rows: rows.len() as f64,
+                columns: HashMap::new(),
+            },
             LogicalPlan::TableScan {
                 table_name,
                 projection,

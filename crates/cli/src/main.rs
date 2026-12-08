@@ -14,6 +14,8 @@ const USAGE: &str = "\
 usage: qf [OPTIONS] \"<SQL>\"
 
 options:
+  --db <DIR>     open (or create) a database in DIR: CREATE TABLE, INSERT, UPDATE, DELETE
+                 store tables there, and committed writes survive restarts
   --data <DIR>   register every .csv/.parquet file in DIR as a table (default: data/sample)
   --mem          decode the tables once and serve them from memory
   -f <FILE>      read the SQL from FILE
@@ -25,6 +27,7 @@ options:
 
 #[derive(Default)]
 struct Args {
+    db: Option<PathBuf>,
     data: Option<PathBuf>,
     mem: bool,
     explain: bool,
@@ -40,13 +43,14 @@ fn parse_args() -> std::result::Result<Args, String> {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--db" => args.db = Some(it.next().ok_or("--db needs a directory")?.into()),
             "--data" => args.data = Some(it.next().ok_or("--data needs a directory")?.into()),
             "--mem" => args.mem = true,
             "-f" | "--file" => {
                 let path = it.next().ok_or("-f needs a file")?;
                 let sql = std::fs::read_to_string(&path)
                     .map_err(|e| format!("cannot read {path}: {e}"))?;
-                sql_parts.push(sql.trim().trim_end_matches(';').to_string());
+                sql_parts.push(sql);
             }
             "--explain" => args.explain = true,
             "--no-optimize" => args.no_optimize = true,
@@ -91,6 +95,9 @@ fn run(args: Args) -> Result<()> {
         return Ok(());
     }
     let mut ctx = build_context(args.data, args.mem)?;
+    if let Some(db) = &args.db {
+        ctx.attach_database(db, Default::default())?;
+    }
     ctx.set_optimizer_enabled(!args.no_optimize);
     let is_explain = args
         .sql

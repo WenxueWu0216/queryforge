@@ -8,6 +8,7 @@ use arrow::compute::kernels::aggregate::{max, max_string, min, min_string};
 use arrow::datatypes::{DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, SchemaRef};
 
 use crate::catalog::{TableEntry, TableSource};
+use crate::database::scan::StorageScanExec;
 use crate::error::Result;
 use crate::expr::ScalarValue;
 use crate::physical_plan::scan::{CsvExec, MemoryExec, ParquetExec};
@@ -245,6 +246,13 @@ pub fn compute_statistics(entry: &TableEntry) -> Result<TableStatistics> {
         )),
         TableSource::Parquet { path } => Arc::new(ParquetExec::new(
             path.clone(),
+            schema.clone(),
+            None,
+            schema.clone(),
+        )),
+        TableSource::Storage(t) => Arc::new(StorageScanExec::new(
+            t.clone(),
+            Arc::new(t.db.snapshot()),
             schema.clone(),
             None,
             schema.clone(),
