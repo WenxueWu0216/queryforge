@@ -236,6 +236,7 @@ impl Db {
     /// Open (or create) the database in `dir`, recovering from the WAL if needed.
     pub fn open(dir: impl AsRef<Path>, opts: Options) -> Result<Db> {
         let start = Instant::now();
+        let _phase = failpoint::phase("recovery");
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
         let mut manifest = Manifest::load(&dir)?.unwrap_or(Manifest {
@@ -568,6 +569,7 @@ impl Inner {
         if ops.is_empty() {
             return Ok(w.last_ts);
         }
+        let _phase = failpoint::phase("commit");
         self.wait_for_room()?;
         let record = WalRecord {
             ts: w.last_ts + 1,
@@ -734,6 +736,7 @@ impl Inner {
 
     /// Flush the oldest immutable memtable. Returns false if there was none.
     fn flush_one(&self) -> Result<bool> {
+        let _phase = failpoint::phase("flush");
         let (mem, log, next_log) = {
             let st = self.state.read().unwrap();
             let Some((mem, log)) = st.imms.first() else {
@@ -810,6 +813,7 @@ impl Inner {
     }
 
     fn compact(&self, c: Compaction) -> Result<()> {
+        let _phase = failpoint::phase("compaction");
         let version = self.state.read().unwrap().version.clone();
         let inputs: Vec<&Arc<LevelFile>> = c.upper.iter().chain(c.lower.iter()).collect();
         let removed: HashSet<u64> = inputs.iter().map(|f| f.meta.id).collect();

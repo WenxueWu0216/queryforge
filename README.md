@@ -22,6 +22,7 @@ SQL ──parse──> AST ──bind──> LogicalPlan ──plan──> Execu
 | 6 | DECIMAL, DATE/INTERVAL, CASE, string functions, CTEs; all 22 TPC-H queries verified against DuckDB; EXPLAIN ANALYZE | done |
 | 7 | LSM-tree storage engine (WAL, SSTables, bloom filters, leveled compaction), CREATE/DROP TABLE, INSERT/UPDATE/DELETE, crash recovery | done |
 | 8 | BEGIN/COMMIT/ROLLBACK with snapshot isolation (MVCC), write-write conflict detection, version GC | done |
+| 9 | Crash and fault-injection harness: injected crash points, torn writes, random SIGKILL, bit flips | done |
 
 ## TPC-H
 
@@ -138,6 +139,18 @@ Join: type=Inner, on=c.c_nationkey = n.n_nationkey  [est_rows=20]
   TableScan: nation AS n projection=[n_nationkey, n_name]  [est_rows=5]
   TableScan: customer AS c projection=[c_name, c_nationkey]  [est_rows=20]
 ```
+
+## Crash testing
+
+`crates/storage/src/bin/crashtest.rs` runs random transactions in a child process and kills it,
+either at one of 22 named crash points (WAL append and fsync, SSTable block/footer writes,
+MANIFEST write and rename, in flush, compaction and recovery; some points leave a torn,
+partially written record) or by SIGKILL at a random time. After each kill it reopens the
+database and checks that every acknowledged transaction is present, the in-flight one is all
+or nothing, and every value passes its checksum. A 10,000-iteration local run killed the engine
+8,630 times and verified 1.8M acknowledged transactions with no loss and no partial commit;
+500 of 500 random bit flips in SSTables and the MANIFEST were detected. CI runs 150 iterations.
+Details: [benchmarks/crash/results.md](benchmarks/crash/results.md).
 
 ## Testing
 

@@ -2,6 +2,7 @@
 
 mod common;
 
+use arrow::array::AsArray;
 use common::{assert_query, run, sample_dir};
 use queryforge_core::SessionContext;
 use queryforge_storage::Options;
@@ -168,55 +169,99 @@ fn stored_tables_mix_with_files() {
     assert!(plan.contains("StorageScanExec"), "{plan}");
 }
 
-/// Runs only as a child process of `committed_writes_survive_a_crash`: commits rows one
-/// statement at a time, reports each commit on stdout, then aborts without closing.
+/// Runs only as a child process of the crash tests: commits two-row INSERT statements
+/// (`i` and `-i`), reports each acknowledged commit on stdout, then aborts without closing.
 #[test]
 fn crash_child() {
     let Ok(dir) = std::env::var("QF_TEST_CRASH_DIR") else {
         return;
     };
-    let ctx = SessionContext::open(&dir).unwrap();
+    let first: i64 = std::env::var("QF_TEST_FIRST").unwrap().parse().unwrap();
+    let ctx = SessionContext::open_with_options(
+        &dir,
+        Options {
+            memtable_bytes: 8 << 10,
+            l0_compaction_trigger: 2,
+            level_base_bytes: 32 << 10,
+            target_file_bytes: 8 << 10,
+            ..Options::default()
+        },
+    )
+    .unwrap();
     run(
         &ctx,
         "CREATE TABLE IF NOT EXISTS log (i BIGINT NOT NULL, note VARCHAR)",
     );
-    for i in 0..200 {
-        run(&ctx, &format!("INSERT INTO log VALUES ({i}, 'row {i}')"));
-        if i % 7 == 0 {
-            run(
-                &ctx,
-                &format!("UPDATE log SET note = 'updated' WHERE i = {i}"),
-            );
-        }
+    for i in first..first + 150 {
+        run(
+            &ctx,
+            &format!("INSERT INTO log VALUES ({i}, 'row {i}'), ({}, 'pair')", -i),
+        );
         println!("committed {i}");
     }
     std::process::abort();
 }
 
-#[test]
-fn committed_writes_survive_a_crash() {
-    let dir = tempfile::tempdir().unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "crash_child", "--nocapture", "--test-threads=1"])
-        .env("QF_TEST_CRASH_DIR", dir.path())
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "the child should have aborted");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let committed = stdout.matches("committed ").count();
-    assert_eq!(committed, 200, "{stdout}");
+fn row_ids(ctx: &SessionContext) -> Vec<i64> {
+    let mut ids = Vec::new();
+    if ctx.database().unwrap().table("log").is_none() {
+        return ids; // crashed before CREATE TABLE committed
+    }
+    for b in ctx.sql("SELECT i FROM log ORDER BY i").unwrap() {
+        ids.extend(
+            b.column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values(),
+        );
+    }
+    ids
+}
 
-    let ctx = SessionContext::open(dir.path()).unwrap();
-    let stats = ctx.database().unwrap().kv().stats();
-    assert!(stats.recovered_wal_records > 200, "{stats:?}");
-    assert_query(
-        &ctx,
-        "SELECT count(*) AS n, count(DISTINCT i) AS d, sum(CASE WHEN note = 'updated' THEN 1 ELSE 0 END) AS u FROM log",
-        "
-+-----+-----+----+
-| n   | d   | u  |
-+-----+-----+----+
-| 200 | 200 | 29 |
-+-----+-----+----+",
+/// Crash a SQL session at random crash points (WAL writes, flushes, compactions, recovery)
+/// over and over; after each crash every acknowledged INSERT is present in full, and the
+/// one in flight is either complete or absent.
+#[test]
+fn committed_writes_survive_crashes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut acknowledged: Vec<i64> = Vec::new();
+    let mut first = 1i64;
+    for iteration in 0..12u64 {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash_child", "--nocapture", "--test-threads=1"])
+            .env("QF_TEST_CRASH_DIR", dir.path())
+            .env("QF_TEST_FIRST", first.to_string())
+            .env("QF_CRASH_AT", (1 + iteration * 97 % 900).to_string())
+            .env("QF_CRASH_SEED", iteration.to_string())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the child should have crashed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let committed: Vec<i64> = stdout
+            .split("committed ")
+            .skip(1)
+            .map(|s| s.split_whitespace().next().unwrap().parse().unwrap())
+            .collect();
+        acknowledged.extend(&committed);
+        let ctx = SessionContext::open(dir.path()).unwrap();
+        let mut ids = row_ids(&ctx);
+        let in_flight = committed.last().map_or(first, |c| c + 1);
+        // The statement cut short may be durable; if so, both of its rows are.
+        if ids.contains(&in_flight) || ids.contains(&-in_flight) {
+            assert!(
+                ids.contains(&in_flight) && ids.contains(&-in_flight),
+                "partial statement {in_flight}"
+            );
+            acknowledged.push(in_flight);
+        }
+        let mut want: Vec<i64> = acknowledged.iter().flat_map(|i| [*i, -*i]).collect();
+        want.sort_unstable();
+        ids.sort_unstable();
+        assert_eq!(ids, want, "iteration {iteration}");
+        first = in_flight + 1;
+    }
+    assert!(
+        acknowledged.len() > 100,
+        "only {} commits",
+        acknowledged.len()
     );
 }
