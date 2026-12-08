@@ -8,6 +8,7 @@ description = "Versioned LSM-tree key-value store with a write-ahead log"
 [dependencies]
 crc32fast.workspace = true
 crossbeam-skiplist.workspace = true
+memmap2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

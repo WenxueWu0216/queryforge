@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::normalize_float_key;
 use arrow::compute::{
     concat_batches, lexsort_to_indices, take_record_batch, SortColumn, SortOptions,
 };
@@ -52,7 +53,7 @@ fn sort_batch(
         .iter()
         .map(|k| {
             Ok(SortColumn {
-                values: k.expr.evaluate_to_array(batch)?,
+                values: normalize_float_key(k.expr.evaluate_to_array(batch)?),
                 options: Some(k.options),
             })
         })

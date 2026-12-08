@@ -193,7 +193,7 @@ fn encode_keys(
 ) -> Result<(Rows, Vec<bool>)> {
     let arrays = keys
         .iter()
-        .map(|k| k.evaluate_to_array(batch))
+        .map(|k| k.evaluate_to_array(batch).map(super::normalize_float_key))
         .collect::<Result<Vec<ArrayRef>>>()?;
     let mut null = vec![false; batch.num_rows()];
     for a in &arrays {

@@ -26,6 +26,19 @@ pub enum ColumnarValue {
 }
 
 impl ColumnarValue {
+    /// Turn -0.0 into 0.0: Arrow compares floats by total order, SQL says they are equal.
+    fn normalize_zero(self) -> Self {
+        match self {
+            ColumnarValue::Scalar(ScalarValue::Float64(v), t) => {
+                ColumnarValue::Scalar(ScalarValue::Float64(v + 0.0), t)
+            }
+            ColumnarValue::Array(a) => {
+                ColumnarValue::Array(crate::physical_plan::normalize_float_key(a))
+            }
+            other => other,
+        }
+    }
+
     /// Materialize as an array of `num_rows` rows.
     pub fn into_array(self, num_rows: usize) -> Result<ArrayRef> {
         match self {
@@ -386,6 +399,11 @@ impl PhysicalExpr {
                     };
                     return Ok(ColumnarValue::Scalar(ScalarValue::Null, t));
                 }
+                let (l, r) = if op.is_comparison() {
+                    (l.normalize_zero(), r.normalize_zero())
+                } else {
+                    (l, r)
+                };
                 let (ld, rd) = (l.to_datum()?, r.to_datum()?);
                 let (ld, rd) = (ld.as_ref(), rd.as_ref());
                 let out: ArrayRef = match op {

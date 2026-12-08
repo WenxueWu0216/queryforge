@@ -14,8 +14,9 @@ use arrow::datatypes::{Field, Int64Type, Schema};
 use arrow::record_batch::RecordBatch;
 use queryforge_storage::Value;
 use sqlparser::ast::{
-    AssignmentTarget, ColumnOption, CreateTable, Delete, FromTable, Insert, ObjectName, ObjectType,
-    Query, Statement, TableFactor, TableObject, TableWithJoins, Update,
+    AssignmentTarget, ColumnOption, CreateTable, Delete, Expr as SqlExpr, FromTable, Ident, Insert,
+    ObjectName, ObjectType, Query, SelectItem, SetExpr, Statement, TableFactor, TableObject,
+    TableWithJoins, Update,
 };
 
 use super::rowcodec::{encode_rows, is_supported};
@@ -309,7 +310,7 @@ impl SessionContext {
         }
         let (name, alias) = single_table(&upd.table, "UPDATE")?;
         let table = db.storage_table(&name)?;
-        let mut new_values: HashMap<usize, String> = HashMap::new();
+        let mut new_values: HashMap<usize, SqlExpr> = HashMap::new();
         for a in &upd.assignments {
             let AssignmentTarget::ColumnName(col) = &a.target else {
                 return Err(not_impl("UPDATE of a column tuple"));
@@ -319,20 +320,19 @@ impl SessionContext {
                 .schema
                 .index_of(&col)
                 .map_err(|_| QfError::Plan(format!("table {name} has no column {col}")))?;
-            if new_values.insert(i, a.value.to_string()).is_some() {
+            if new_values.insert(i, a.value.clone()).is_some() {
                 return Err(QfError::Plan(format!("column {col} assigned twice")));
             }
         }
-        let select: Vec<String> = table
+        let select: Vec<SqlExpr> = table
             .schema
             .fields()
             .iter()
             .enumerate()
             .map(|(i, f)| {
                 new_values
-                    .get(&i)
-                    .cloned()
-                    .unwrap_or_else(|| quote(f.name()))
+                    .remove(&i)
+                    .unwrap_or_else(|| SqlExpr::Identifier(Ident::with_quote('"', f.name())))
             })
             .collect();
         let batches = self.select_with_rowid(db, &name, alias, &select, upd.selection.as_ref())?;
@@ -384,31 +384,40 @@ impl SessionContext {
     }
 
     /// `SELECT _rowid, <exprs> FROM name [alias] [WHERE cond]` over the current read view.
+    /// The user's expressions are put into the AST as they are: printing them back to SQL
+    /// text is not lossless (`- -2` prints as `--2`, a comment).
     fn select_with_rowid(
         &self,
         db: &Database,
         name: &str,
         alias: Option<String>,
-        exprs: &[String],
-        selection: Option<&sqlparser::ast::Expr>,
+        exprs: &[SqlExpr],
+        selection: Option<&SqlExpr>,
     ) -> Result<Vec<RecordBatch>> {
-        let mut sql = format!("SELECT {}", quote(ROWID_COLUMN));
-        for e in exprs {
-            sql.push_str(", ");
-            sql.push_str(e);
-        }
-        sql.push_str(&format!(" FROM {}", quote(name)));
+        let mut sql = format!("SELECT {} FROM {}", quote(ROWID_COLUMN), quote(name));
         if let Some(a) = alias {
             sql.push_str(&format!(" AS {}", quote(&a)));
         }
-        if let Some(cond) = selection {
-            sql.push_str(&format!(" WHERE {cond}"));
+        let mut statement = parse_sql(&sql)?;
+        let Statement::Query(query) = &mut statement else {
+            unreachable!("built a SELECT")
+        };
+        let SetExpr::Select(select) = query.body.as_mut() else {
+            unreachable!("built a SELECT")
+        };
+        for (i, e) in exprs.iter().enumerate() {
+            // Distinct aliases, so two equal expressions do not clash as output columns.
+            select.projection.push(SelectItem::ExprWithAlias {
+                expr: e.clone(),
+                alias: Ident::with_quote('"', format!("_new{i}")),
+            });
         }
+        select.selection = selection.cloned();
         let catalog = DmlCatalog {
             base: self.catalog(),
             name: name.to_string(),
             entry: db.entry_with_rowid(name)?,
         };
-        self.query_rows(&catalog, parse_sql(&sql)?)
+        self.query_rows(&catalog, statement)
     }
 }

@@ -81,7 +81,7 @@ impl ArithmeticTypes {
 
 /// Coercion for `l op r` where `op` is `+ - * / %`.
 ///
-/// - integers stay integers, except `/`, which always produces DOUBLE;
+/// - integers stay integers; `/` truncates toward zero, as in PostgreSQL and SQLite;
 /// - DECIMAL `+ - *` stay exact (Hive/Arrow precision rules), DECIMAL `/` and `%` give DOUBLE;
 /// - anything with DOUBLE is DOUBLE;
 /// - `date ± interval` is a date, `date - date` is a number of days.
@@ -119,7 +119,7 @@ pub fn arithmetic_types(l: &DataType, op: Operator, r: &DataType) -> Result<Arit
     }
     let any_float = *l == Float64 || *r == Float64;
     let any_decimal = matches!(l, Decimal128(..)) || matches!(r, Decimal128(..));
-    if any_float || matches!(op, Operator::Divide) || (any_decimal && op == Operator::Modulo) {
+    if any_float || (any_decimal && matches!(op, Operator::Divide | Operator::Modulo)) {
         return Ok(ArithmeticTypes::same(Float64));
     }
     if !any_decimal {
