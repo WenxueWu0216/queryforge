@@ -3,7 +3,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use arrow::array::AsArray;
+
 use crate::catalog::{Catalog, MemoryCatalog, TableSource};
+use crate::context::SessionContext;
 use crate::error::{QfError, Result};
 use crate::physical_plan::collect;
 use crate::physical_plan::scan::ParquetExec;
@@ -44,6 +47,22 @@ pub fn query(n: usize) -> Result<&'static str> {
         .get(n.wrapping_sub(1))
         .map(|q| q.trim().trim_end_matches(';'))
         .ok_or_else(|| QfError::Plan(format!("TPC-H has queries 1..=22, not {n}")))
+}
+
+/// Copy every TPC-H table from `<dir>/<table>.parquet` into the context's database
+/// (`CREATE TABLE <table> AS SELECT * FROM <file>`). Returns the rows loaded.
+pub fn load_into_database(ctx: &mut SessionContext, dir: &Path) -> Result<u64> {
+    let mut rows = 0;
+    for table in TABLES {
+        let source = format!("tpch_file_{table}");
+        ctx.register_parquet(&source, dir.join(format!("{table}.parquet")))?;
+        let result = ctx.sql(&format!("CREATE TABLE {table} AS SELECT * FROM {source}"))?;
+        rows += result[0]
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0) as u64;
+    }
+    Ok(rows)
 }
 
 /// Register `<dir>/<table>.parquet` for every TPC-H table. With `in_memory`, the files are
