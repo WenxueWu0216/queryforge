@@ -137,8 +137,7 @@ pub fn evaluate(
                             return None;
                         }
                         let d = digits.as_ref().map_or(0, |d| d.value(i)).clamp(-30, 30);
-                        let m = 10f64.powi(d as i32);
-                        Some((x.value(i) * m).round() / m)
+                        Some(round_float(x.value(i), d as i32))
                     })
                     .collect();
                 Arc::new(out)
@@ -172,8 +171,75 @@ pub fn evaluate(
     }
 }
 
+/// ROUND for DOUBLE: half away from zero, with ties judged on the exact binary value, so
+/// `ROUND(3.65, 1)` is 3.6 (3.65 is stored as 3.6499999...), as in SQLite.
+fn round_float(x: f64, digits: i32) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    if digits < 0 {
+        let m = 10f64.powi(-digits);
+        return (x / m).round() * m;
+    }
+    let m = 10f64.powi(digits);
+    let scaled = x * m;
+    // `x * m` is rounded, so only results within a few ulps of a .5 tie can be wrong.
+    let frac = (scaled - scaled.trunc()).abs();
+    if (frac - 0.5).abs() > 8.0 * f64::EPSILON * scaled.abs().max(1.0) {
+        return scaled.round() / m;
+    }
+    // Near a tie: decide on the exact decimal expansion of x.
+    let d = digits as usize;
+    let text = format!("{:.*}", d + 40, x.abs());
+    let (int_part, frac_part) = text.split_once('.').unwrap_or((&text, ""));
+    let mut kept: Vec<u8> = int_part.bytes().chain(frac_part.bytes().take(d)).collect();
+    if frac_part.as_bytes().get(d).is_some_and(|&c| c >= b'5') {
+        // Increment the kept decimal digits, carrying.
+        let mut i = kept.len();
+        loop {
+            if i == 0 {
+                kept.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if kept[i] == b'9' {
+                kept[i] = b'0';
+            } else {
+                kept[i] += 1;
+                break;
+            }
+        }
+    }
+    let split = kept.len() - d;
+    let rounded = format!(
+        "{}.{}",
+        std::str::from_utf8(&kept[..split]).unwrap(),
+        std::str::from_utf8(&kept[split..]).unwrap()
+    );
+    let v: f64 = rounded.parse().unwrap_or(scaled.round() / m);
+    if x < 0.0 {
+        -v
+    } else {
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn round_decides_ties_on_the_exact_value() {
+        use super::round_float;
+        assert_eq!(round_float(3.65, 1), 3.6); // stored as 3.64999...
+        assert_eq!(round_float(-2.55, 1), -2.5); // -2.54999...
+        assert_eq!(round_float(0.125, 2), 0.13); // exact tie: away from zero
+        assert_eq!(round_float(-0.125, 2), -0.13);
+        assert_eq!(round_float(2.5, 0), 3.0);
+        assert_eq!(round_float(9.995, 2), 9.99); // 9.99499...
+        assert_eq!(round_float(99.95, 1), 100.0); // 99.9500000000000028...
+        assert_eq!(round_float(1250.0, -2), 1300.0);
+        assert_eq!(round_float(1.23456, 3), 1.235);
+    }
+
     use super::*;
 
     #[test]
