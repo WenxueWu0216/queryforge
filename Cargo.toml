@@ -19,6 +19,7 @@ queryforge-core = { path = "crates/core" }
 queryforge-storage = { path = "crates/storage" }
 crc32fast = "1"
 crossbeam-skiplist = "0.1"
+memmap2 = "0.9"
 tempfile = "3"
 
 [profile.release]

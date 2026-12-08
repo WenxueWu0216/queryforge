@@ -18,9 +18,10 @@
 use std::cmp::Ordering;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use memmap2::Mmap;
 
 use crate::bloom::{hash_key, Bloom};
 use crate::codec::{crc32, put_bytes, put_u32, put_u64, Reader};
@@ -61,14 +62,15 @@ fn decode_block(data: &[u8]) -> Result<Vec<Entry>> {
     Ok(out)
 }
 
-/// Split `data` into payload and trailing crc32, and verify it.
-fn verify(data: &[u8], what: &str) -> Result<()> {
+/// Split `data` into payload and trailing crc32, and verify it. `what` names the data in
+/// the error and is only built on failure.
+fn verify(data: &[u8], what: impl Fn() -> String) -> Result<()> {
     if data.len() < 4 {
-        return Err(corruption(format!("{what}: too short")));
+        return Err(corruption(format!("{}: too short", what())));
     }
     let (payload, crc) = data.split_at(data.len() - 4);
     if crc32(payload) != u32::from_le_bytes(crc.try_into().unwrap()) {
-        return Err(corruption(format!("{what}: checksum mismatch")));
+        return Err(corruption(format!("{}: checksum mismatch", what())));
     }
     Ok(())
 }
@@ -232,11 +234,14 @@ impl TableWriter {
     }
 }
 
-/// An open table. The index and bloom filter live in memory; data blocks are read on demand.
+/// An open table. The index and bloom filter live in memory; data blocks are read on demand
+/// from a read-only memory map of the file (no read syscall or copy per block). Table files
+/// are never modified or truncated after they are written, so the map stays valid; a
+/// deleted file stays mapped until the last reader drops it.
 #[derive(Debug)]
 pub struct Table {
     pub id: u64,
-    file: File,
+    map: Mmap,
     index: Vec<IndexEntry>,
     bloom: Bloom,
     pub entries: u64,
@@ -252,9 +257,11 @@ impl Table {
         if size < FOOTER_LEN as u64 {
             return Err(corruption(format!("{name}: file too short")));
         }
-        let mut footer = vec![0; FOOTER_LEN];
-        file.read_exact_at(&mut footer, size - FOOTER_LEN as u64)?;
-        let mut r = Reader::new(&footer);
+        // SAFETY: table files are immutable once written (see the type's docs).
+        let map = unsafe { Mmap::map(&file)? };
+        let size = map.len() as u64;
+        let footer = &map[map.len() - FOOTER_LEN..];
+        let mut r = Reader::new(footer);
         let index_off = r.u64()?;
         let index_len = r.u32()?;
         let bloom_off = r.u64()?;
@@ -267,13 +274,15 @@ impl Table {
         if magic != MAGIC || crc32(&footer[..crc_pos]) != crc {
             return Err(corruption(format!("{name}: bad footer")));
         }
-        if index_off + index_len as u64 > size || bloom_off + bloom_len as u64 > size {
-            return Err(corruption(format!("{name}: footer offsets out of range")));
-        }
+        let region = |off: u64, len: u32| -> Result<&[u8]> {
+            off.checked_add(len as u64)
+                .filter(|end| *end <= size)
+                .map(|end| &map[off as usize..end as usize])
+                .ok_or_else(|| corruption(format!("{name}: footer offsets out of range")))
+        };
 
-        let mut index_data = vec![0; index_len as usize];
-        file.read_exact_at(&mut index_data, index_off)?;
-        verify(&index_data, &format!("{name}: index block"))?;
+        let index_data = region(index_off, index_len)?;
+        verify(index_data, || format!("{name}: index block"))?;
         let mut r = Reader::new(&index_data[..index_data.len() - 4]);
         let n = r.u32()? as usize;
         let mut index = Vec::with_capacity(n.min(1 << 20));
@@ -286,14 +295,13 @@ impl Table {
             });
         }
 
-        let mut bloom_data = vec![0; bloom_len as usize];
-        file.read_exact_at(&mut bloom_data, bloom_off)?;
-        verify(&bloom_data, &format!("{name}: bloom block"))?;
+        let bloom_data = region(bloom_off, bloom_len)?;
+        verify(bloom_data, || format!("{name}: bloom block"))?;
         let bloom = Bloom::decode(&mut Reader::new(&bloom_data[..bloom_data.len() - 4]))?;
 
         Ok(Self {
             id,
-            file,
+            map,
             index,
             bloom,
             entries,
@@ -304,9 +312,12 @@ impl Table {
 
     fn read_block(&self, i: usize) -> Result<Vec<Entry>> {
         let ie = &self.index[i];
-        let mut data = vec![0; ie.len as usize];
-        self.file.read_exact_at(&mut data, ie.offset)?;
-        verify(&data, &format!("table {} block {i}", self.id))?;
+        let what = || format!("table {} block {i}", self.id);
+        let data = (ie.offset as usize)
+            .checked_add(ie.len as usize)
+            .and_then(|end| self.map.get(ie.offset as usize..end))
+            .ok_or_else(|| corruption(format!("{}: out of range", what())))?;
+        verify(data, what)?;
         decode_block(&data[..data.len() - 4])
     }
 
