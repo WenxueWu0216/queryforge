@@ -5,7 +5,7 @@
 //! snapshot sees, and `GcIter` drops versions no snapshot can see during compaction.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::binary_heap::{BinaryHeap, PeekMut};
 
 use crate::error::Result;
 use crate::types::{compare_versions, Entry, Timestamp, Value};
@@ -48,7 +48,9 @@ impl Ord for HeapItem {
 pub struct MergeIter {
     sources: Vec<EntryIter>,
     heap: BinaryHeap<HeapItem>,
-    last: Option<(Vec<u8>, Timestamp)>,
+    /// Last emitted `(key, ts)`; the key buffer is reused instead of cloned per entry.
+    last_key: Vec<u8>,
+    last_ts: Option<Timestamp>,
     error: Option<crate::StorageError>,
     started: bool,
 }
@@ -58,7 +60,8 @@ impl MergeIter {
         Self {
             sources,
             heap: BinaryHeap::new(),
-            last: None,
+            last_key: Vec::new(),
+            last_ts: None,
             error: None,
             started: false,
         }
@@ -88,16 +91,26 @@ impl Iterator for MergeIter {
                 self.heap.clear();
                 return Some(Err(e));
             }
-            let HeapItem { entry, source } = self.heap.pop()?;
-            self.pull(source);
-            if self
-                .last
-                .as_ref()
-                .is_some_and(|(k, t)| *k == entry.key && *t == entry.ts)
-            {
+            // Take the smallest entry and refill from the same source in place: one
+            // sift-down instead of a pop plus a push, and none at all while that source
+            // keeps producing the smallest entries (the common case for a scan).
+            let mut top = self.heap.peek_mut()?;
+            let source = top.source;
+            let entry = match self.sources[source].next() {
+                Some(Ok(next)) => std::mem::replace(&mut top.entry, next),
+                other => {
+                    if let Some(Err(e)) = other {
+                        self.error = Some(e);
+                    }
+                    PeekMut::pop(top).entry
+                }
+            };
+            if self.last_ts == Some(entry.ts) && self.last_key == entry.key {
                 continue;
             }
-            self.last = Some((entry.key.clone(), entry.ts));
+            self.last_key.clear();
+            self.last_key.extend_from_slice(&entry.key);
+            self.last_ts = Some(entry.ts);
             return Some(Ok(entry));
         }
     }
@@ -108,7 +121,9 @@ impl Iterator for MergeIter {
 pub struct VisibleIter {
     inner: EntryIter,
     read_ts: Timestamp,
-    current: Option<Vec<u8>>,
+    /// Key whose visible version was already decided (reused buffer).
+    current: Vec<u8>,
+    has_current: bool,
 }
 
 impl VisibleIter {
@@ -116,7 +131,8 @@ impl VisibleIter {
         Self {
             inner,
             read_ts,
-            current: None,
+            current: Vec::new(),
+            has_current: false,
         }
     }
 }
@@ -130,10 +146,12 @@ impl Iterator for VisibleIter {
                 Ok(e) => e,
                 Err(err) => return Some(Err(err)),
             };
-            if e.ts > self.read_ts || self.current.as_ref() == Some(&e.key) {
+            if e.ts > self.read_ts || (self.has_current && self.current == e.key) {
                 continue; // too new, or an older version of a key already decided
             }
-            self.current = Some(e.key.clone());
+            self.current.clear();
+            self.current.extend_from_slice(&e.key);
+            self.has_current = true;
             if let Value::Put(v) = e.value {
                 return Some(Ok((e.key, v)));
             }
