@@ -7,7 +7,7 @@ use arrow::datatypes::SchemaRef;
 use super::{BatchStream, ExecutionPlan};
 use crate::error::Result;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LimitExec {
     input: Arc<dyn ExecutionPlan>,
     skip: usize,
@@ -29,6 +29,16 @@ impl ExecutionPlan for LimitExec {
     }
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![self.input.clone()]
+    }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = super::take_children(children)?;
+        Ok(Arc::new(Self {
+            input,
+            ..self.clone()
+        }))
     }
     fn details(&self) -> String {
         match self.fetch {

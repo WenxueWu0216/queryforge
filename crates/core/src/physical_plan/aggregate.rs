@@ -430,7 +430,7 @@ impl GroupTable {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HashAggregateExec {
     input: Arc<dyn ExecutionPlan>,
     group_exprs: Vec<PhysicalExpr>,
@@ -533,6 +533,16 @@ impl ExecutionPlan for HashAggregateExec {
     }
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![self.input.clone()]
+    }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = super::take_children(children)?;
+        Ok(Arc::new(Self {
+            input,
+            ..self.clone()
+        }))
     }
     fn details(&self) -> String {
         let g: Vec<String> = self.group_exprs.iter().map(ToString::to_string).collect();

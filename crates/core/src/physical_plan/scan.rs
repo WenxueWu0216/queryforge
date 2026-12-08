@@ -76,7 +76,7 @@ fn projection_names(file_schema: &SchemaRef, projection: &Option<Vec<usize>>) ->
 }
 
 /// Scan of in-memory batches.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MemoryExec {
     table: String,
     batches: Vec<RecordBatch>,
@@ -113,6 +113,13 @@ impl ExecutionPlan for MemoryExec {
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![]
     }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        super::take_children::<0>(children)?;
+        Ok(Arc::new(self.clone()))
+    }
     fn details(&self) -> String {
         format!(
             "table={}, batches={}{}",
@@ -136,7 +143,7 @@ impl ExecutionPlan for MemoryExec {
 }
 
 /// Streaming CSV scan.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CsvExec {
     path: PathBuf,
     has_header: bool,
@@ -176,6 +183,13 @@ impl ExecutionPlan for CsvExec {
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![]
     }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        super::take_children::<0>(children)?;
+        Ok(Arc::new(self.clone()))
+    }
     fn details(&self) -> String {
         format!(
             "file={}{}",
@@ -200,7 +214,7 @@ impl ExecutionPlan for CsvExec {
 }
 
 /// Streaming Parquet scan with column projection.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParquetExec {
     path: PathBuf,
     source_schema: SchemaRef,
@@ -233,6 +247,13 @@ impl ExecutionPlan for ParquetExec {
     }
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![]
+    }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        super::take_children::<0>(children)?;
+        Ok(Arc::new(self.clone()))
     }
     fn details(&self) -> String {
         format!(

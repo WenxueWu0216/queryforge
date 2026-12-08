@@ -14,7 +14,7 @@ use super::{BatchStream, ExecutionPlan};
 use crate::error::{QfError, Result};
 use crate::physical_expr::PhysicalExpr;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NestedLoopJoinExec {
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
@@ -130,6 +130,17 @@ impl ExecutionPlan for NestedLoopJoinExec {
     }
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![self.left.clone(), self.right.clone()]
+    }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [left, right] = super::take_children(children)?;
+        Ok(Arc::new(Self {
+            left,
+            right,
+            ..self.clone()
+        }))
     }
     fn details(&self) -> String {
         let kind = if self.preserve_left { "Left" } else { "Inner" };

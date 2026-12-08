@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -13,6 +14,7 @@ use crate::cost::{display_with_estimates, CardinalityEstimator};
 use crate::error::Result;
 use crate::logical_plan::LogicalPlan;
 use crate::optimizer::{Optimizer, OptimizerContext};
+use crate::physical_plan::analyze::{display_analyzed, instrument};
 use crate::physical_plan::{collect, display_plan, ExecutionPlan};
 use crate::physical_planner::PhysicalPlanner;
 use crate::planner::SqlToRel;
@@ -104,10 +106,21 @@ impl SessionContext {
     /// `EXPLAIN [VERBOSE] <query>` returns the plans as a two-column table.
     pub fn sql(&self, sql: &str) -> Result<Vec<RecordBatch>> {
         if let Statement::Explain {
-            statement, verbose, ..
+            statement,
+            verbose,
+            analyze,
+            ..
         } = parse_sql(sql)?
         {
-            let rows = self.explain_statement(*statement, verbose)?;
+            let rows = if analyze {
+                let (plan, elapsed_ms) = self.analyze_statement(*statement)?;
+                vec![
+                    ("analyzed_plan".to_string(), plan),
+                    ("total_time".to_string(), format!("{elapsed_ms:.2}ms")),
+                ]
+            } else {
+                self.explain_statement(*statement, verbose)?
+            };
             return explain_batch(rows);
         }
         let logical = self.optimize(&self.create_logical_plan(sql)?)?;
@@ -145,9 +158,44 @@ impl SessionContext {
         Ok(rows)
     }
 
+    /// Run a statement with every operator instrumented. Returns the annotated physical
+    /// plan (estimated vs actual rows, time per operator) and the total time in ms.
+    fn analyze_statement(&self, statement: Statement) -> Result<(String, f64)> {
+        let start = Instant::now();
+        let logical = SqlToRel::new(&self.catalog).statement_to_plan(statement)?;
+        let optimized = self.optimize(&logical)?;
+        let planner = PhysicalPlanner::with_estimates(&self.catalog);
+        let physical = planner.create_physical_plan(&optimized)?;
+        let instrumented = instrument(&physical, &planner.take_estimates())?;
+        let planning_ms = start.elapsed().as_secs_f64() * 1e3;
+        collect(instrumented.as_ref())?;
+        let total_ms = start.elapsed().as_secs_f64() * 1e3;
+        let text = format!(
+            "{}
+planning: {planning_ms:.2}ms, execution: {:.2}ms",
+            display_analyzed(instrumented.as_ref()),
+            total_ms - planning_ms
+        );
+        Ok((text, total_ms))
+    }
+
+    /// `EXPLAIN ANALYZE` text for a query: runs it and reports per-operator metrics.
+    pub fn explain_analyze(&self, sql: &str) -> Result<String> {
+        let statement = match parse_sql(sql)? {
+            Statement::Explain { statement, .. } => *statement,
+            other => other,
+        };
+        Ok(self.analyze_statement(statement)?.0)
+    }
+
     /// Human-readable EXPLAIN text for a query (or for an `EXPLAIN ...` statement).
     pub fn explain(&self, sql: &str) -> Result<String> {
         let (statement, verbose) = match parse_sql(sql)? {
+            Statement::Explain {
+                statement,
+                analyze: true,
+                ..
+            } => return Ok(self.analyze_statement(*statement)?.0),
             Statement::Explain {
                 statement, verbose, ..
             } => (*statement, verbose),
