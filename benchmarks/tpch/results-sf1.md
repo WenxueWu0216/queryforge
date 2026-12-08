@@ -40,7 +40,7 @@ QueryForge is faster than pandas on 18 of 22 queries; total 5026 ms vs 10668 ms 
 Reproduce:
 
 ```
-tpchgen-cli -s 1 --format parquet -o data/tpch/sf1
+tpchgen-cli parquet -s 1 --output-dir=data/tpch/sf1
 python scripts/tpch_reference.py answers data/tpch/sf1 data/tpch/answers-sf1
 QF_TPCH_DATA=$PWD/data/tpch/sf1 QF_TPCH_ANSWERS=$PWD/data/tpch/answers-sf1 cargo test --release --test tpch
 QF_TPCH_DATA=$PWD/data/tpch/sf1 cargo bench --bench tpch
