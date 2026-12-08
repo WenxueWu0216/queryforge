@@ -108,6 +108,17 @@ impl Transaction {
     pub fn rollback(self) {}
 }
 
+impl std::fmt::Debug for Transaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Transaction(read_ts={}, writes={})",
+            self.read_ts(),
+            self.writes.len()
+        )
+    }
+}
+
 /// Printable form of a key: text if it is mostly printable, else hex.
 pub fn describe_key(key: &[u8]) -> String {
     if key.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
@@ -186,7 +197,9 @@ mod tests {
     }
 
     fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
-        v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        v.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -202,7 +215,11 @@ mod tests {
         t1.put(b"c".to_vec(), b"33".to_vec());
         assert_eq!(all(&t1), pairs(&[("c", "33"), ("d", "4")]));
         assert_eq!(t1.get(b"b").unwrap(), None);
-        assert_eq!(db.get(b"d").unwrap(), None, "uncommitted writes are invisible");
+        assert_eq!(
+            db.get(b"d").unwrap(),
+            None,
+            "uncommitted writes are invisible"
+        );
         t1.commit().unwrap();
         let t2 = db.begin();
         assert_eq!(all(&t2), pairs(&[("b", "2"), ("c", "33"), ("d", "4")]));
@@ -220,9 +237,16 @@ mod tests {
         t2.put(b"y".to_vec(), b"t2".to_vec());
         t1.commit().unwrap();
         let err = t2.commit().unwrap_err();
-        assert!(matches!(err, StorageError::WriteConflict { ref key } if key == "x"), "{err}");
+        assert!(
+            matches!(err, StorageError::WriteConflict { ref key } if key == "x"),
+            "{err}"
+        );
         assert_eq!(db.get(b"x").unwrap(), Some(b"t1".to_vec()));
-        assert_eq!(db.get(b"y").unwrap(), None, "the aborted transaction wrote nothing");
+        assert_eq!(
+            db.get(b"y").unwrap(),
+            None,
+            "the aborted transaction wrote nothing"
+        );
 
         // Disjoint keys never conflict; a rolled-back transaction leaves no trace.
         let mut a = db.begin();
@@ -247,7 +271,8 @@ mod tests {
         let reader = db.begin();
         for round in 0..20 {
             for i in 0..200u32 {
-                db.put(&i.to_be_bytes(), format!("new{round}").as_bytes()).unwrap();
+                db.put(&i.to_be_bytes(), format!("new{round}").as_bytes())
+                    .unwrap();
             }
             db.flush().unwrap();
         }
@@ -268,6 +293,9 @@ mod tests {
             db.flush().unwrap();
         }
         assert!(db.stats().versions_dropped > dropped_while_open);
-        assert_eq!(db.get(&5u32.to_be_bytes()).unwrap(), Some(b"final".to_vec()));
+        assert_eq!(
+            db.get(&5u32.to_be_bytes()).unwrap(),
+            Some(b"final".to_vec())
+        );
     }
 }

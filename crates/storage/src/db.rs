@@ -89,6 +89,8 @@ pub struct DbStats {
     pub tombstones_dropped: u64,
     pub bloom_skips: u64,
     pub files_per_level: Vec<usize>,
+    /// Versions (puts and tombstones) stored in table files.
+    pub table_entries: u64,
     pub bytes_per_level: Vec<u64>,
     pub memtable_bytes: usize,
     pub immutable_memtables: usize,
@@ -416,6 +418,32 @@ impl Db {
         self.inner.do_work()
     }
 
+    /// Flush, then merge every table file into one sorted run at the deepest level in use,
+    /// dropping every version that no open snapshot can see (like a full VACUUM).
+    pub fn compact_all(&self) -> Result<()> {
+        self.flush()?;
+        let _guard = self.inner.work.lock().unwrap();
+        let version = self.inner.state.read().unwrap().version.clone();
+        let deepest = version
+            .levels
+            .iter()
+            .rposition(|l| !l.is_empty())
+            .unwrap_or(0)
+            .max(1);
+        let (lower, upper): (Vec<_>, Vec<_>) = version
+            .all_files()
+            .cloned()
+            .partition(|f| f.meta.level as usize == deepest);
+        if upper.is_empty() && lower.is_empty() {
+            return Ok(());
+        }
+        self.inner.compact(Compaction {
+            upper,
+            lower,
+            output_level: deepest,
+        })
+    }
+
     pub fn stats(&self) -> DbStats {
         let mut s = self.inner.stats.lock().unwrap().clone();
         let st = self.inner.state.read().unwrap();
@@ -426,6 +454,7 @@ impl Db {
             .iter()
             .map(|l| l.iter().map(|f| f.meta.size).sum())
             .collect();
+        s.table_entries = st.version.all_files().map(|f| f.meta.entries).sum();
         s.memtable_bytes = st.mem.approx_bytes();
         s.immutable_memtables = st.imms.len();
         s.last_ts = self.last_ts();
@@ -814,15 +843,24 @@ impl Inner {
                 .iter()
                 .flatten()
                 .all(|f| !f.overlaps_closed(&lo, &hi));
+            // L0 files overlap, so each is its own source (newest first); the files of a
+            // deeper level are disjoint and read as one concatenated source.
             let mut sources: Vec<EntryIter> = Vec::new();
-            if c.output_level == 1 {
-                for f in &c.upper {
-                    sources.push(Box::new(TableIter::new(f.table.clone(), b"", None)));
-                }
-            } else {
-                sources.push(level_iter(&c.upper, b"", None));
+            let mut by_level: BTreeMap<u32, Vec<Arc<LevelFile>>> = BTreeMap::new();
+            for f in c.upper.iter().chain(c.lower.iter()) {
+                by_level.entry(f.meta.level).or_default().push(f.clone());
             }
-            sources.push(level_iter(&c.lower, b"", None));
+            for (level, mut files) in by_level {
+                if level == 0 {
+                    files.sort_by_key(|f| std::cmp::Reverse(f.meta.id));
+                    for f in files {
+                        sources.push(Box::new(TableIter::new(f.table.clone(), b"", None)));
+                    }
+                } else {
+                    files.sort_by(|a, b| a.meta.smallest.cmp(&b.meta.smallest));
+                    sources.push(level_iter(&files, b"", None));
+                }
+            }
             let gc = GcIter::new(
                 Box::new(MergeIter::new(sources)),
                 self.gc_watermark(),
