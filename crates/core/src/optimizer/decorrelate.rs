@@ -1,4 +1,4 @@
-//! Subquery decorrelation (子查询去关联): rewrite subqueries in WHERE/HAVING into joins.
+//! Subquery decorrelation: rewrite subqueries in WHERE/HAVING into joins.
 //!
 //! - `EXISTS (... WHERE inner = outer ...)`   -> LeftSemi join on the correlated predicates
 //! - `NOT EXISTS (...)`                       -> LeftAnti join

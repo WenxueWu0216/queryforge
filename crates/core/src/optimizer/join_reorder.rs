@@ -1,4 +1,4 @@
-//! Cost-based join reordering (连接重排序) with dynamic programming over subsets (DPsub).
+//! Cost-based join reordering with dynamic programming over subsets (DPsub).
 //!
 //! A maximal tree of inner joins is flattened into a *join graph*: the inputs ("relations")
 //! and the join predicates between them. For every subset S of relations we estimate the
