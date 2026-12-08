@@ -690,13 +690,56 @@ impl<'a> SqlToRel<'a> {
                 pattern,
                 escape_char,
             } => {
-                if any || escape_char.is_some() {
-                    return Err(not_impl("LIKE ANY / ESCAPE"));
+                if any {
+                    return Err(not_impl("LIKE ANY"));
+                }
+                // The generic dialect binds `=` tighter than LIKE, so `s LIKE 'a%' = TRUE`
+                // arrives as `s LIKE ('a%' = TRUE)` (or with the comparison inside ESCAPE).
+                // Patterns and escapes are never boolean: rotate to `(s LIKE 'a%') = TRUE`,
+                // as PostgreSQL and SQLite parse it.
+                let is_comparison = |e: &SqlExpr| {
+                    matches!(e, SqlExpr::BinaryOp { op, .. }
+                        if map_binary_op(op).is_ok_and(|op| op.is_comparison()))
+                };
+                let (pattern, escape_char, rest) = match (*pattern, escape_char) {
+                    (p, Some(e)) if is_comparison(&e) => {
+                        let SqlExpr::BinaryOp { left, op, right } = *e else {
+                            unreachable!()
+                        };
+                        (Box::new(p), Some(left), Some((op, right)))
+                    }
+                    (SqlExpr::BinaryOp { left, op, right }, None)
+                        if map_binary_op(&op).is_ok_and(|op| op.is_comparison()) =>
+                    {
+                        (left, None, Some((op, right)))
+                    }
+                    (p, e) => (Box::new(p), e, None),
+                };
+                if let Some((op, right)) = rest {
+                    let like = SqlExpr::Like {
+                        negated,
+                        any,
+                        expr,
+                        pattern,
+                        escape_char,
+                    };
+                    return self.sql_to_expr(
+                        SqlExpr::BinaryOp {
+                            left: Box::new(like),
+                            op,
+                            right,
+                        },
+                        schema,
+                    );
+                }
+                let mut pattern = self.sql_to_expr(*pattern, schema)?;
+                if let Some(escape) = escape_char {
+                    pattern = with_escape(pattern, self.sql_to_expr(*escape, schema)?)?;
                 }
                 Ok(Expr::Like {
                     expr: Box::new(self.sql_to_expr(*expr, schema)?),
                     negated,
-                    pattern: Box::new(self.sql_to_expr(*pattern, schema)?),
+                    pattern: Box::new(pattern),
                 })
             }
             SqlExpr::InList {
@@ -1113,4 +1156,41 @@ fn not_impl(msg: impl Into<String>) -> QfError {
 
 fn plan_err(msg: impl Into<String>) -> QfError {
     QfError::Plan(msg.into())
+}
+
+/// Rewrite a LIKE pattern written with `ESCAPE 'c'` to the backslash escapes the LIKE
+/// kernel understands. `ESCAPE ''` turns escaping off.
+fn with_escape(pattern: Expr, escape: Expr) -> Result<Expr> {
+    let escape = match escape {
+        Expr::Literal(ScalarValue::Utf8(e)) if e.chars().count() <= 1 => e.chars().next(),
+        _ => return Err(QfError::Plan("ESCAPE must be a single character".into())),
+    };
+    if escape == Some('\\') {
+        return Ok(pattern);
+    }
+    let Expr::Literal(ScalarValue::Utf8(p)) = pattern else {
+        return Err(not_impl("ESCAPE with a non-constant pattern"));
+    };
+    let mut out = String::with_capacity(p.len());
+    let mut chars = p.chars();
+    while let Some(c) = chars.next() {
+        if Some(c) == escape {
+            match chars.next() {
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => {
+                    return Err(QfError::Plan(
+                        "LIKE pattern ends with the escape character".into(),
+                    ))
+                }
+            }
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(Expr::Literal(ScalarValue::Utf8(out)))
 }
