@@ -318,7 +318,9 @@ impl GroupsAccumulator for CountDistinctAcc {
     ) -> Result<()> {
         self.resize(num_groups);
         let v = values.expect("COUNT DISTINCT has an argument");
-        let rows = self.converter.convert_columns(std::slice::from_ref(v))?;
+        let rows = self
+            .converter
+            .convert_columns(&[super::normalize_float_key(v.clone())])?;
         for (i, g) in groups.iter().enumerate() {
             if v.is_valid(i) {
                 self.sets[*g as usize].insert(rows.row(i).as_ref().into());
@@ -403,7 +405,12 @@ impl GroupTable {
 
     /// Group index of every row of `columns`, inserting unseen keys.
     fn intern(&mut self, columns: &[ArrayRef], out: &mut Vec<u32>) -> Result<()> {
-        let rows = self.converter.convert_columns(columns)?;
+        let columns: Vec<ArrayRef> = columns
+            .iter()
+            .cloned()
+            .map(super::normalize_float_key)
+            .collect();
+        let rows = self.converter.convert_columns(&columns)?;
         out.clear();
         for row in rows.iter() {
             let hash = self.hasher.hash_one(row.as_ref());

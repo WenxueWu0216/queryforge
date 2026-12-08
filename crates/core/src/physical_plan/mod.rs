@@ -4,7 +4,8 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use arrow::datatypes::SchemaRef;
+use arrow::array::{ArrayRef, AsArray};
+use arrow::datatypes::{Float64Type, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
 use crate::error::{QfError, Result};
@@ -19,6 +20,15 @@ pub mod projection;
 pub mod scan;
 pub mod sort;
 pub mod values;
+
+/// SQL treats -0.0 and 0.0 as equal, but their bit patterns (and Arrow's row encoding and
+/// total-order sort) differ. Key columns for grouping, joining and sorting go through this.
+pub(crate) fn normalize_float_key(a: ArrayRef) -> ArrayRef {
+    match a.as_primitive_opt::<Float64Type>() {
+        Some(f) => Arc::new(f.unary::<_, Float64Type>(|x| x + 0.0)),
+        None => a,
+    }
+}
 
 /// Target number of rows per batch produced by scans.
 pub const BATCH_SIZE: usize = 8192;
