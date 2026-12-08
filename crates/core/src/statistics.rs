@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::kernels::aggregate::{max, max_string, min, min_string};
-use arrow::datatypes::{DataType, Date32Type, Float64Type, Int64Type, SchemaRef};
+use arrow::datatypes::{DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, SchemaRef};
 
 use crate::catalog::{TableEntry, TableSource};
 use crate::error::Result;
@@ -118,6 +118,9 @@ fn pick(
                     (y < x) == want_less && y != x
                 }
                 (ScalarValue::Date32(x), ScalarValue::Date32(y)) => (y < x) == want_less && y != x,
+                (ScalarValue::Decimal128(x, ..), ScalarValue::Decimal128(y, ..)) => {
+                    (y < x) == want_less && y != x
+                }
                 (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => (y < x) == want_less && y != x,
                 _ => false,
             };
@@ -169,6 +172,18 @@ impl ColumnStatsBuilder {
                 (
                     min(a).map(ScalarValue::Date32),
                     max(a).map(ScalarValue::Date32),
+                )
+            }
+            DataType::Decimal128(p, scale) => {
+                let a = array.as_primitive::<Decimal128Type>();
+                for v in a.iter().flatten() {
+                    self.hll
+                        .add_hash(mix64(v as u64 ^ ((v >> 64) as u64).rotate_left(17)));
+                }
+                let (p, scale) = (*p, *scale);
+                (
+                    min(a).map(|v| ScalarValue::Decimal128(v, p, scale)),
+                    max(a).map(|v| ScalarValue::Decimal128(v, p, scale)),
                 )
             }
             DataType::Utf8 => {

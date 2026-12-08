@@ -5,14 +5,17 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Datum, Scalar};
+use arrow::compute::kernels::zip::zip;
 use arrow::compute::kernels::{boolean, cmp, comparison, numeric};
-use arrow::compute::{cast, filter_record_batch};
+use arrow::compute::{cast, filter_record_batch, prep_null_mask_filter};
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 
 use crate::error::{QfError, Result};
-use crate::expr::{Expr, Operator, ScalarValue};
+use crate::expr::{Expr, Operator, ScalarFunc, ScalarValue};
+use crate::functions;
 use crate::schema::QfSchema;
+use crate::types::{arithmetic_types, common_type};
 
 /// Result of evaluating an expression on a batch: a full column or a single constant.
 /// Keeping constants as scalars avoids materializing `n` copies of a literal.
@@ -82,19 +85,22 @@ pub enum PhysicalExpr {
         expr: Box<PhysicalExpr>,
         to: DataType,
     },
+    /// Branches are already cast to `data_type`.
+    Case {
+        when_then: Vec<(PhysicalExpr, PhysicalExpr)>,
+        else_expr: Option<Box<PhysicalExpr>>,
+        data_type: DataType,
+    },
+    ScalarFunction {
+        func: ScalarFunc,
+        args: Vec<PhysicalExpr>,
+        return_type: DataType,
+    },
 }
 
 /// Common type two operands are cast to before a comparison.
 pub(crate) fn comparison_type(l: &DataType, r: &DataType) -> Result<DataType> {
-    Ok(match (l, r) {
-        _ if l == r => l.clone(),
-        (DataType::Null, other) | (other, DataType::Null) => other.clone(),
-        (DataType::Float64, _) | (_, DataType::Float64) if l.is_numeric() && r.is_numeric() => {
-            DataType::Float64
-        }
-        _ if l.is_numeric() && r.is_numeric() => DataType::Int64,
-        _ => return Err(QfError::Plan(format!("cannot compare {l} with {r}"))),
-    })
+    common_type(l, r).ok_or_else(|| QfError::Plan(format!("cannot compare {l} with {r}")))
 }
 
 pub(crate) fn cast_if_needed(expr: PhysicalExpr, from: &DataType, to: &DataType) -> PhysicalExpr {
@@ -133,15 +139,17 @@ pub fn create_physical_expr(expr: &Expr, schema: &QfSchema) -> Result<PhysicalEx
         Expr::BinaryExpr { left, op, right } => {
             let lt = left.data_type(schema)?;
             let rt = right.data_type(schema)?;
-            let target = if op.is_logical() {
-                DataType::Boolean
+            let (l_target, r_target) = if op.is_logical() {
+                (DataType::Boolean, DataType::Boolean)
             } else if op.is_comparison() {
-                comparison_type(&lt, &rt)?
+                let t = comparison_type(&lt, &rt)?;
+                (t.clone(), t)
             } else {
-                expr.data_type(schema)?
+                let t = arithmetic_types(&lt, *op, &rt)?;
+                (t.left, t.right)
             };
-            let l = cast_if_needed(create_physical_expr(left, schema)?, &lt, &target);
-            let r = cast_if_needed(create_physical_expr(right, schema)?, &rt, &target);
+            let l = cast_if_needed(create_physical_expr(left, schema)?, &lt, &l_target);
+            let r = cast_if_needed(create_physical_expr(right, schema)?, &rt, &r_target);
             PhysicalExpr::Binary {
                 left: Box::new(l),
                 op: *op,
@@ -227,6 +235,86 @@ pub fn create_physical_expr(expr: &Expr, schema: &QfSchema) -> Result<PhysicalEx
             let from = e.data_type(schema)?;
             cast_if_needed(create_physical_expr(e, schema)?, &from, data_type)
         }
+        Expr::Case {
+            when_then,
+            else_expr,
+        } => {
+            let data_type = expr.data_type(schema)?;
+            let branch = |e: &Expr| -> Result<PhysicalExpr> {
+                let t = e.data_type(schema)?;
+                Ok(cast_if_needed(
+                    create_physical_expr(e, schema)?,
+                    &t,
+                    &data_type,
+                ))
+            };
+            let when_then = when_then
+                .iter()
+                .map(|(w, t)| {
+                    let wt = w.data_type(schema)?;
+                    let w =
+                        cast_if_needed(create_physical_expr(w, schema)?, &wt, &DataType::Boolean);
+                    Ok((w, branch(t)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let else_expr = else_expr
+                .as_deref()
+                .map(|e| branch(e).map(Box::new))
+                .transpose()?;
+            PhysicalExpr::Case {
+                when_then,
+                else_expr,
+                data_type,
+            }
+        }
+        Expr::ScalarFunction {
+            func: ScalarFunc::NullIf,
+            args,
+        } => {
+            // NULLIF(a, b) == CASE WHEN a = b THEN NULL ELSE a END
+            let rewritten = Expr::Case {
+                when_then: vec![(
+                    Expr::BinaryExpr {
+                        left: Box::new(args[0].clone()),
+                        op: Operator::Eq,
+                        right: Box::new(args[1].clone()),
+                    },
+                    Expr::Literal(ScalarValue::Null),
+                )],
+                else_expr: Some(Box::new(args[0].clone())),
+            };
+            create_physical_expr(&rewritten, schema)?
+        }
+        Expr::ScalarFunction { func, args } => {
+            let return_type = expr.data_type(schema)?;
+            let types = args
+                .iter()
+                .map(|a| a.data_type(schema))
+                .collect::<Result<Vec<_>>>()?;
+            // COALESCE merges its arguments into one column; everything else takes its
+            // arguments as they are (NULL literals get the type the function expects).
+            let compiled = args
+                .iter()
+                .zip(&types)
+                .enumerate()
+                .map(|(i, (a, t))| {
+                    let target = match func {
+                        ScalarFunc::Coalesce => return_type.clone(),
+                        _ if *t != DataType::Null => t.clone(),
+                        ScalarFunc::Substring | ScalarFunc::Round if i > 0 => DataType::Int64,
+                        ScalarFunc::Abs | ScalarFunc::Round => return_type.clone(),
+                        ScalarFunc::DatePart(_) => DataType::Date32,
+                        _ => DataType::Utf8,
+                    };
+                    Ok(cast_if_needed(create_physical_expr(a, schema)?, t, &target))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            PhysicalExpr::ScalarFunction {
+                func: *func,
+                args: compiled,
+                return_type,
+            }
+        }
         Expr::OuterColumn { .. }
         | Expr::Exists { .. }
         | Expr::InSubquery { .. }
@@ -294,7 +382,7 @@ impl PhysicalExpr {
                     let t = if op.is_comparison() {
                         DataType::Boolean
                     } else {
-                        l.data_type()
+                        arithmetic_types(&l.data_type(), *op, &r.data_type())?.result
                     };
                     return Ok(ColumnarValue::Scalar(ScalarValue::Null, t));
                 }
@@ -398,6 +486,47 @@ impl PhysicalExpr {
                     Ok(result)
                 }
             }
+            PhysicalExpr::Case {
+                when_then,
+                else_expr,
+                data_type,
+            } => {
+                // Branches are evaluated over the whole batch; the first true WHEN wins,
+                // so the masks are applied from the last branch to the first.
+                let mut result = match else_expr {
+                    Some(e) => e.evaluate(batch)?.into_array(n)?,
+                    None => arrow::array::new_null_array(data_type, n),
+                };
+                for (when, then) in when_then.iter().rev() {
+                    let mask = as_boolean(when.evaluate(batch)?, n)?;
+                    let mask = if mask.null_count() > 0 {
+                        prep_null_mask_filter(&mask)
+                    } else {
+                        mask
+                    };
+                    let then = then.evaluate(batch)?.to_datum()?;
+                    result = zip(&mask, then.as_ref(), &result)?;
+                }
+                Ok(ColumnarValue::Array(result))
+            }
+            PhysicalExpr::ScalarFunction {
+                func,
+                args,
+                return_type,
+            } => {
+                let values = args
+                    .iter()
+                    .map(|a| a.evaluate(batch))
+                    .collect::<Result<Vec<_>>>()?;
+                let scalar = values.iter().all(ColumnarValue::is_scalar);
+                let len = if scalar { 1 } else { n };
+                let arrays = values
+                    .into_iter()
+                    .map(|v| v.into_array(len))
+                    .collect::<Result<Vec<_>>>()?;
+                let out = functions::evaluate(*func, &arrays, return_type, len)?;
+                wrap(out, scalar)
+            }
             PhysicalExpr::Cast { expr, to } => {
                 let v = expr.evaluate(batch)?;
                 match v {
@@ -454,6 +583,24 @@ impl fmt::Display for PhysicalExpr {
                 write!(f, "{expr} {not}IN ({})", items.join(", "))
             }
             PhysicalExpr::Cast { expr, to } => write!(f, "CAST({expr} AS {to})"),
+            PhysicalExpr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => {
+                write!(f, "CASE")?;
+                for (w, t) in when_then {
+                    write!(f, " WHEN {w} THEN {t}")?;
+                }
+                if let Some(e) = else_expr {
+                    write!(f, " ELSE {e}")?;
+                }
+                write!(f, " END")
+            }
+            PhysicalExpr::ScalarFunction { func, args, .. } => {
+                let items: Vec<String> = args.iter().map(ToString::to_string).collect();
+                write!(f, "{func}({})", items.join(", "))
+            }
         }
     }
 }

@@ -13,7 +13,7 @@ use arrow::array::{
     StringArray,
 };
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Date32Type, Float64Type, Int64Type, SchemaRef};
+use arrow::datatypes::{DataType, Date32Type, Decimal128Type, Float64Type, Int64Type, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow::row::{RowConverter, Rows, SortField};
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -95,10 +95,22 @@ impl GroupsAccumulator for CountAcc {
     }
 }
 
-/// SUM over Int64 or Float64; a group with only NULLs sums to NULL.
+/// SUM over Int64, Float64 or Decimal128; a group with only NULLs sums to NULL.
 struct SumAcc<T: ArrowPrimitiveType> {
     sums: Vec<T::Native>,
     seen: Vec<bool>,
+    /// Output type (carries precision and scale for decimals).
+    data_type: DataType,
+}
+
+impl<T: ArrowPrimitiveType> SumAcc<T> {
+    fn new(data_type: DataType) -> Self {
+        Self {
+            sums: vec![],
+            seen: vec![],
+            data_type,
+        }
+    }
 }
 
 impl<T: ArrowPrimitiveType> GroupsAccumulator for SumAcc<T>
@@ -116,7 +128,11 @@ where
         num_groups: usize,
     ) -> Result<()> {
         self.resize(num_groups);
-        let v = values.expect("SUM has an argument").as_primitive::<T>();
+        let v = values.expect("SUM has an argument");
+        if v.data_type() == &DataType::Null {
+            return Ok(()); // SUM(NULL): every value is NULL
+        }
+        let v = v.as_primitive::<T>();
         let raw = v.values();
         for (i, g) in groups.iter().enumerate() {
             if v.is_valid(i) {
@@ -135,7 +151,7 @@ where
             .zip(seen)
             .map(|(s, ok)| ok.then_some(s))
             .collect();
-        Ok(Arc::new(out))
+        Ok(Arc::new(out.with_data_type(self.data_type.clone())))
     }
 }
 
@@ -182,6 +198,17 @@ impl GroupsAccumulator for AvgAcc {
 struct MinMaxAcc<T: ArrowPrimitiveType> {
     best: Vec<Option<T::Native>>,
     is_min: bool,
+    data_type: DataType,
+}
+
+impl<T: ArrowPrimitiveType> MinMaxAcc<T> {
+    fn new(is_min: bool, data_type: DataType) -> Self {
+        Self {
+            best: vec![],
+            is_min,
+            data_type,
+        }
+    }
 }
 
 impl<T: ArrowPrimitiveType> GroupsAccumulator for MinMaxAcc<T>
@@ -223,7 +250,7 @@ where
     }
     fn evaluate(&mut self) -> Result<ArrayRef> {
         let out: PrimitiveArray<T> = std::mem::take(&mut self.best).into_iter().collect();
-        Ok(Arc::new(out))
+        Ok(Arc::new(out.with_data_type(self.data_type.clone())))
     }
 }
 
@@ -323,30 +350,25 @@ fn create_accumulator(agg: &AggregateExpr) -> Result<Box<dyn GroupsAccumulator>>
     let is_min = agg.func == Min;
     Ok(match (agg.func, t) {
         (Count, _) => Box::new(CountAcc { counts: vec![] }),
-        (Sum, DataType::Int64) => Box::new(SumAcc::<Int64Type> {
-            sums: vec![],
-            seen: vec![],
-        }),
-        (Sum, DataType::Float64) => Box::new(SumAcc::<Float64Type> {
-            sums: vec![],
-            seen: vec![],
-        }),
+        (Sum, DataType::Int64) => Box::new(SumAcc::<Int64Type>::new(DataType::Int64)),
+        (Sum, DataType::Float64 | DataType::Null) => {
+            Box::new(SumAcc::<Float64Type>::new(DataType::Float64))
+        }
+        (Sum, DataType::Decimal128(_, s)) => {
+            Box::new(SumAcc::<Decimal128Type>::new(DataType::Decimal128(38, *s)))
+        }
         (Avg, _) => Box::new(AvgAcc {
             sums: vec![],
             counts: vec![],
         }),
-        (Min | Max, DataType::Int64) => Box::new(MinMaxAcc::<Int64Type> {
-            best: vec![],
-            is_min,
-        }),
-        (Min | Max, DataType::Float64) => Box::new(MinMaxAcc::<Float64Type> {
-            best: vec![],
-            is_min,
-        }),
-        (Min | Max, DataType::Date32) => Box::new(MinMaxAcc::<Date32Type> {
-            best: vec![],
-            is_min,
-        }),
+        (Min | Max, DataType::Int64) => Box::new(MinMaxAcc::<Int64Type>::new(is_min, t.clone())),
+        (Min | Max, DataType::Float64) => {
+            Box::new(MinMaxAcc::<Float64Type>::new(is_min, t.clone()))
+        }
+        (Min | Max, DataType::Date32) => Box::new(MinMaxAcc::<Date32Type>::new(is_min, t.clone())),
+        (Min | Max, DataType::Decimal128(..)) => {
+            Box::new(MinMaxAcc::<Decimal128Type>::new(is_min, t.clone()))
+        }
         (Min | Max, DataType::Utf8) => Box::new(MinMaxStringAcc {
             best: vec![],
             is_min,

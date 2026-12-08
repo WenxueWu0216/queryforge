@@ -5,6 +5,7 @@ pub mod context;
 pub mod cost;
 pub mod error;
 pub mod expr;
+pub mod functions;
 pub mod logical_plan;
 pub mod optimizer;
 pub mod physical_expr;
@@ -14,6 +15,7 @@ pub mod planner;
 pub mod schema;
 pub mod sql;
 pub mod statistics;
+pub mod types;
 
 pub use context::SessionContext;
 pub use error::{QfError, Result};
