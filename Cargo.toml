@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/storage", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,10 @@ hashbrown = "0.17"
 rusqlite = { version = "0.40", features = ["bundled"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 queryforge-core = { path = "crates/core" }
+queryforge-storage = { path = "crates/storage" }
+crc32fast = "1"
+crossbeam-skiplist = "0.1"
+tempfile = "3"
 
 [profile.release]
 debug = true
