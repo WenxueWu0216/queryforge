@@ -7,9 +7,10 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 
-use crate::error::Result;
+use crate::error::{QfError, Result};
 
 pub mod aggregate;
+pub mod analyze;
 pub mod filter;
 pub mod hash_join;
 pub mod limit;
@@ -35,11 +36,32 @@ pub trait ExecutionPlan: Debug + Send + Sync {
     /// Child operators.
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>>;
 
+    /// The same operator over new children (same number and order as `children()`).
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>>;
+
     /// Operator-specific details for EXPLAIN (without the name).
     fn details(&self) -> String;
 
     /// Start executing and return the output stream.
     fn execute(&self) -> Result<BatchStream>;
+
+    /// The metrics wrapper, if this operator is one (EXPLAIN ANALYZE).
+    fn as_metrics(&self) -> Option<&analyze::MetricsExec> {
+        None
+    }
+}
+
+/// Unpack exactly `N` children for `with_new_children`.
+pub(crate) fn take_children<const N: usize>(
+    children: Vec<Arc<dyn ExecutionPlan>>,
+) -> Result<[Arc<dyn ExecutionPlan>; N]> {
+    let n = children.len();
+    children
+        .try_into()
+        .map_err(|_| QfError::Internal(format!("expected {N} children, got {n}")))
 }
 
 /// Indented physical plan, one operator per line.

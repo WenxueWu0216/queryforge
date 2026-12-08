@@ -4,15 +4,19 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::array::{
-    new_null_array, Array, ArrayRef, AsArray, BooleanArray, Date32Array, Float64Array, Int64Array,
-    StringArray,
+    new_null_array, Array, ArrayRef, AsArray, BooleanArray, Date32Array, Decimal128Array,
+    Float64Array, Int64Array, IntervalMonthDayNanoArray, StringArray,
 };
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Date32Type, Field, Float64Type, Int64Type};
+use arrow::datatypes::{
+    DataType, Date32Type, Decimal128Type, Field, Float64Type, Int64Type, IntervalMonthDayNano,
+    IntervalMonthDayNanoType, IntervalUnit,
+};
 
 use crate::error::{QfError, Result};
 use crate::logical_plan::LogicalPlan;
 use crate::schema::{QfField, QfSchema};
+use crate::types::{arithmetic_types, common_type, INTERVAL_TYPE, MAX_DECIMAL_PRECISION};
 
 /// A constant value.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +28,10 @@ pub enum ScalarValue {
     Utf8(String),
     /// Days since 1970-01-01.
     Date32(i32),
+    /// Unscaled value, precision, scale: `Decimal128(12345, 10, 2)` is `123.45`.
+    Decimal128(i128, u8, i8),
+    /// `INTERVAL '...'`: months, days and nanoseconds are kept apart (a month has no fixed length).
+    Interval(IntervalMonthDayNano),
 }
 
 impl ScalarValue {
@@ -36,6 +44,8 @@ impl ScalarValue {
             ScalarValue::Float64(_) => DataType::Float64,
             ScalarValue::Utf8(_) => DataType::Utf8,
             ScalarValue::Date32(_) => DataType::Date32,
+            ScalarValue::Decimal128(_, p, s) => DataType::Decimal128(*p, *s),
+            ScalarValue::Interval(_) => INTERVAL_TYPE,
         }
     }
 
@@ -55,6 +65,12 @@ impl ScalarValue {
                 Arc::new(StringArray::from_iter_values(std::iter::repeat_n(v, len)))
             }
             ScalarValue::Date32(v) => Arc::new(Date32Array::from_value(*v, len)),
+            ScalarValue::Decimal128(v, p, s) => Arc::new(
+                Decimal128Array::from_value(*v, len)
+                    .with_precision_and_scale(*p, *s)
+                    .expect("valid decimal type"),
+            ),
+            ScalarValue::Interval(v) => Arc::new(IntervalMonthDayNanoArray::from_value(*v, len)),
         }
     }
 
@@ -83,6 +99,12 @@ impl ScalarValue {
             DataType::Float64 => ScalarValue::Float64(array.as_primitive::<Float64Type>().value(i)),
             DataType::Utf8 => ScalarValue::Utf8(array.as_string::<i32>().value(i).to_string()),
             DataType::Date32 => ScalarValue::Date32(array.as_primitive::<Date32Type>().value(i)),
+            DataType::Decimal128(p, s) => {
+                ScalarValue::Decimal128(array.as_primitive::<Decimal128Type>().value(i), *p, *s)
+            }
+            DataType::Interval(IntervalUnit::MonthDayNano) => {
+                ScalarValue::Interval(array.as_primitive::<IntervalMonthDayNanoType>().value(i))
+            }
             other => {
                 return Err(QfError::NotImplemented(format!("scalar of type {other}")));
             }
@@ -102,8 +124,60 @@ impl fmt::Display for ScalarValue {
                 Some(date) => write!(f, "DATE '{date}'"),
                 None => write!(f, "DATE({d})"),
             },
+            ScalarValue::Decimal128(v, _, s) => write!(f, "{}", format_decimal(*v, *s)),
+            ScalarValue::Interval(v) => {
+                let mut parts = Vec::new();
+                if v.months != 0 {
+                    parts.push(format!("{} months", v.months));
+                }
+                if v.days != 0 || (v.months == 0 && v.nanoseconds == 0) {
+                    parts.push(format!("{} days", v.days));
+                }
+                if v.nanoseconds != 0 {
+                    parts.push(format!("{} ns", v.nanoseconds));
+                }
+                write!(f, "INTERVAL '{}'", parts.join(" "))
+            }
         }
     }
+}
+
+/// `12345` with scale 2 -> `"123.45"`.
+pub fn format_decimal(value: i128, scale: i8) -> String {
+    if scale <= 0 {
+        return (value * 10i128.pow((-scale) as u32)).to_string();
+    }
+    let digits = value.unsigned_abs().to_string();
+    let scale = scale as usize;
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (int, frac) = padded.split_at(padded.len() - scale);
+    let sign = if value < 0 { "-" } else { "" };
+    format!("{sign}{int}.{frac}")
+}
+
+/// Parse an exact numeric literal such as `0.06` into (unscaled value, precision, scale).
+/// `None` if it has an exponent or more than 38 significant digits.
+pub fn parse_decimal(text: &str) -> Option<(i128, u8, i8)> {
+    let (int, frac) = text.split_once('.').unwrap_or((text, ""));
+    if int.is_empty() && frac.is_empty() {
+        return None;
+    }
+    if !int.chars().chain(frac.chars()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let digits = format!("{int}{frac}");
+    let significant = digits.trim_start_matches('0');
+    let scale = frac.len();
+    let precision = significant.len().max(scale).max(1);
+    if precision > MAX_DECIMAL_PRECISION as usize {
+        return None;
+    }
+    let value: i128 = if significant.is_empty() {
+        0
+    } else {
+        significant.parse().ok()?
+    };
+    Some((value, precision as u8, scale as i8))
 }
 
 /// A (possibly qualified) column reference such as `o.o_orderkey`.
@@ -235,6 +309,170 @@ impl fmt::Display for AggregateFunc {
     }
 }
 
+/// Fields `EXTRACT` can take from a date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateField {
+    Year,
+    Month,
+    Day,
+}
+
+/// Built-in scalar (row-by-row) functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarFunc {
+    /// `SUBSTRING(s FROM start [FOR len])`, 1-based like SQL.
+    Substring,
+    Upper,
+    Lower,
+    /// Length in characters.
+    CharLength,
+    Trim,
+    Ltrim,
+    Rtrim,
+    Abs,
+    /// `ROUND(x [, digits])`.
+    Round,
+    /// First non-NULL argument.
+    Coalesce,
+    /// `NULLIF(a, b)`: NULL if a = b, else a.
+    NullIf,
+    /// `a || b`: NULL if either side is NULL.
+    Concat,
+    /// `EXTRACT(field FROM date)`.
+    DatePart(DateField),
+}
+
+impl ScalarFunc {
+    /// Look up a function by its (lowercase) SQL name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "substring" | "substr" => ScalarFunc::Substring,
+            "upper" => ScalarFunc::Upper,
+            "lower" => ScalarFunc::Lower,
+            "length" | "char_length" | "character_length" => ScalarFunc::CharLength,
+            "trim" => ScalarFunc::Trim,
+            "ltrim" => ScalarFunc::Ltrim,
+            "rtrim" => ScalarFunc::Rtrim,
+            "abs" => ScalarFunc::Abs,
+            "round" => ScalarFunc::Round,
+            "coalesce" => ScalarFunc::Coalesce,
+            "nullif" => ScalarFunc::NullIf,
+            "concat" => ScalarFunc::Concat,
+            _ => return None,
+        })
+    }
+
+    /// Allowed number of arguments (inclusive range).
+    fn arity(self) -> (usize, usize) {
+        match self {
+            ScalarFunc::Substring => (2, 3),
+            ScalarFunc::Round => (1, 2),
+            ScalarFunc::Coalesce => (1, usize::MAX),
+            ScalarFunc::NullIf | ScalarFunc::Concat => (2, 2),
+            _ => (1, 1),
+        }
+    }
+
+    /// Result type for the given argument types (also checks argument types).
+    pub fn return_type(self, args: &[DataType]) -> Result<DataType> {
+        let (lo, hi) = self.arity();
+        if args.len() < lo || args.len() > hi {
+            return Err(type_err(format!(
+                "{self} takes {lo}..{} arguments, got {}",
+                if hi == usize::MAX {
+                    "n".into()
+                } else {
+                    hi.to_string()
+                },
+                args.len()
+            )));
+        }
+        let is_string = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Null);
+        let is_int = |t: &DataType| matches!(t, DataType::Int64 | DataType::Null);
+        let numeric = |t: &DataType| t.is_numeric() || *t == DataType::Null;
+        let ok = match self {
+            ScalarFunc::Substring => is_string(&args[0]) && args[1..].iter().all(is_int),
+            ScalarFunc::Upper
+            | ScalarFunc::Lower
+            | ScalarFunc::CharLength
+            | ScalarFunc::Trim
+            | ScalarFunc::Ltrim
+            | ScalarFunc::Rtrim => is_string(&args[0]),
+            ScalarFunc::Concat => args.iter().all(is_string),
+            ScalarFunc::Abs => numeric(&args[0]),
+            ScalarFunc::Round => numeric(&args[0]) && args[1..].iter().all(is_int),
+            ScalarFunc::DatePart(_) => matches!(args[0], DataType::Date32 | DataType::Null),
+            ScalarFunc::Coalesce | ScalarFunc::NullIf => true,
+        };
+        if !ok {
+            let types: Vec<String> = args.iter().map(ToString::to_string).collect();
+            return Err(type_err(format!(
+                "{self} does not accept ({})",
+                types.join(", ")
+            )));
+        }
+        Ok(match self {
+            ScalarFunc::Substring
+            | ScalarFunc::Upper
+            | ScalarFunc::Lower
+            | ScalarFunc::Trim
+            | ScalarFunc::Ltrim
+            | ScalarFunc::Rtrim
+            | ScalarFunc::Concat => DataType::Utf8,
+            ScalarFunc::CharLength | ScalarFunc::DatePart(_) => DataType::Int64,
+            ScalarFunc::Abs => match &args[0] {
+                DataType::Null => DataType::Int64,
+                t => t.clone(),
+            },
+            ScalarFunc::Round => match &args[0] {
+                DataType::Int64 => DataType::Int64,
+                _ => DataType::Float64,
+            },
+            ScalarFunc::Coalesce => {
+                let mut t = DataType::Null;
+                for a in args {
+                    t = common_type(&t, a).ok_or_else(|| {
+                        type_err(format!("COALESCE arguments {t} and {a} are incompatible"))
+                    })?;
+                }
+                t
+            }
+            ScalarFunc::NullIf => {
+                common_type(&args[0], &args[1]).ok_or_else(|| {
+                    type_err(format!(
+                        "NULLIF arguments {} and {} are incompatible",
+                        args[0], args[1]
+                    ))
+                })?;
+                args[0].clone()
+            }
+        })
+    }
+}
+
+impl fmt::Display for ScalarFunc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            ScalarFunc::Substring => "substring",
+            ScalarFunc::Upper => "upper",
+            ScalarFunc::Lower => "lower",
+            ScalarFunc::CharLength => "char_length",
+            ScalarFunc::Trim => "trim",
+            ScalarFunc::Ltrim => "ltrim",
+            ScalarFunc::Rtrim => "rtrim",
+            ScalarFunc::Abs => "abs",
+            ScalarFunc::Round => "round",
+            ScalarFunc::Coalesce => "coalesce",
+            ScalarFunc::NullIf => "nullif",
+            ScalarFunc::Concat => "concat",
+            ScalarFunc::DatePart(DateField::Year) => "extract_year",
+            ScalarFunc::DatePart(DateField::Month) => "extract_month",
+            ScalarFunc::DatePart(DateField::Day) => "extract_day",
+        };
+        write!(f, "{s}")
+    }
+}
+
 /// A logical expression tree.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -295,6 +533,16 @@ pub enum Expr {
     },
     /// `(subquery)` used as a value; returns one column and at most one row.
     ScalarSubquery(Arc<LogicalPlan>),
+    /// Searched CASE: the first `when` that is true picks its `then`; otherwise `else_expr`
+    /// (NULL if absent). A simple `CASE x WHEN v ...` is bound as `WHEN x = v`.
+    Case {
+        when_then: Vec<(Expr, Expr)>,
+        else_expr: Option<Box<Expr>>,
+    },
+    ScalarFunction {
+        func: ScalarFunc,
+        args: Vec<Expr>,
+    },
 }
 
 /// Split `a AND b AND c` into `[a, b, c]`.
@@ -396,7 +644,17 @@ impl Expr {
                 v.extend(list.iter());
                 v
             }
-            Expr::AggregateFunction { args, .. } => args.iter().collect(),
+            Expr::AggregateFunction { args, .. } | Expr::ScalarFunction { args, .. } => {
+                args.iter().collect()
+            }
+            Expr::Case {
+                when_then,
+                else_expr,
+            } => {
+                let mut v: Vec<&Expr> = when_then.iter().flat_map(|(w, t)| [w, t]).collect();
+                v.extend(else_expr.as_deref());
+                v
+            }
         }
     }
 
@@ -455,6 +713,20 @@ impl Expr {
                 args: it.collect(),
                 distinct: *distinct,
             },
+            Expr::ScalarFunction { func, .. } => Expr::ScalarFunction {
+                func: *func,
+                args: it.collect(),
+            },
+            Expr::Case {
+                when_then,
+                else_expr,
+            } => {
+                let pairs = (0..when_then.len()).map(|_| (*next(), *next())).collect();
+                Expr::Case {
+                    when_then: pairs,
+                    else_expr: else_expr.as_ref().map(|_| next()),
+                }
+            }
         }
     }
 
@@ -641,6 +913,34 @@ impl Expr {
                 Ok(DataType::Boolean)
             }
             Expr::ScalarSubquery(subquery) => Ok(subquery.schema().field(0).data_type().clone()),
+            Expr::Case {
+                when_then,
+                else_expr,
+            } => {
+                let mut t = DataType::Null;
+                for (when, then) in when_then {
+                    expect_boolean(&when.data_type(schema)?, self)?;
+                    let b = then.data_type(schema)?;
+                    t = common_type(&t, &b).ok_or_else(|| {
+                        type_err(format!("CASE branches have types {t} and {b}: {self}"))
+                    })?;
+                }
+                if let Some(e) = else_expr {
+                    let b = e.data_type(schema)?;
+                    t = common_type(&t, &b).ok_or_else(|| {
+                        type_err(format!("CASE branches have types {t} and {b}: {self}"))
+                    })?;
+                }
+                Ok(t)
+            }
+            Expr::ScalarFunction { func, args } => {
+                let types = args
+                    .iter()
+                    .map(|a| a.data_type(schema))
+                    .collect::<Result<Vec<_>>>()?;
+                func.return_type(&types)
+                    .map_err(|e| type_err(format!("{e}: {self}")))
+            }
         }
     }
 
@@ -660,6 +960,35 @@ impl Expr {
             Expr::ScalarSubquery(_) => Ok(true),
             Expr::InSubquery { expr, subquery, .. } => {
                 Ok(expr.nullable(schema)? || subquery.schema().field(0).is_nullable())
+            }
+            Expr::Case {
+                when_then,
+                else_expr,
+            } => match else_expr {
+                None => Ok(true),
+                Some(e) => {
+                    for (_, then) in when_then {
+                        if then.nullable(schema)? {
+                            return Ok(true);
+                        }
+                    }
+                    e.nullable(schema)
+                }
+            },
+            Expr::ScalarFunction {
+                func: ScalarFunc::NullIf,
+                ..
+            } => Ok(true),
+            Expr::ScalarFunction {
+                func: ScalarFunc::Coalesce,
+                args,
+            } => {
+                for a in args {
+                    if !a.nullable(schema)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
             other => {
                 for child in other.children() {
@@ -699,9 +1028,9 @@ fn expect_boolean(t: &DataType, expr: &Expr) -> Result<()> {
     }
 }
 
-/// Two types can be compared if equal, both numeric, or one is NULL.
+/// Two types can be compared if they have a common type (equal, both numeric, or one NULL).
 fn comparable(l: &DataType, r: &DataType) -> bool {
-    l == r || (l.is_numeric() && r.is_numeric()) || *l == DataType::Null || *r == DataType::Null
+    common_type(l, r).is_some()
 }
 
 /// Result type of `l op r`.
@@ -718,17 +1047,9 @@ fn binary_type(l: &DataType, op: Operator, r: &DataType, expr: &Expr) -> Result<
             Err(type_err(format!("cannot compare {l} with {r}: {expr}")))
         };
     }
-    let numeric = |t: &DataType| t.is_numeric() || *t == DataType::Null;
-    if !numeric(l) || !numeric(r) {
-        return Err(type_err(format!(
-            "cannot apply {op} to {l} and {r}: {expr}"
-        )));
-    }
-    if op == Operator::Divide || *l == DataType::Float64 || *r == DataType::Float64 {
-        Ok(DataType::Float64)
-    } else {
-        Ok(DataType::Int64)
-    }
+    arithmetic_types(l, op, r)
+        .map(|t| t.result)
+        .map_err(|e| type_err(format!("{e}: {expr}")))
 }
 
 /// Result type of an aggregate over an input of type `input`.
@@ -737,7 +1058,14 @@ fn aggregate_type(func: AggregateFunc, input: &DataType, expr: &Expr) -> Result<
         AggregateFunc::Count => Ok(DataType::Int64),
         AggregateFunc::Min | AggregateFunc::Max => Ok(input.clone()),
         AggregateFunc::Sum if input.is_integer() => Ok(DataType::Int64),
-        AggregateFunc::Sum | AggregateFunc::Avg if input.is_numeric() => Ok(DataType::Float64),
+        AggregateFunc::Sum => match input {
+            DataType::Decimal128(_, s) => Ok(DataType::Decimal128(MAX_DECIMAL_PRECISION, *s)),
+            DataType::Float64 | DataType::Null => Ok(DataType::Float64),
+            _ => Err(type_err(format!("{func} does not accept {input}: {expr}"))),
+        },
+        AggregateFunc::Avg if input.is_numeric() || *input == DataType::Null => {
+            Ok(DataType::Float64)
+        }
         _ => Err(type_err(format!("{func} does not accept {input}: {expr}"))),
     }
 }
@@ -751,7 +1079,9 @@ fn paren(e: &Expr) -> String {
         | Expr::AggregateFunction { .. }
         | Expr::Negative(_)
         | Expr::OuterColumn { .. }
-        | Expr::ScalarSubquery(_) => e.to_string(),
+        | Expr::ScalarSubquery(_)
+        | Expr::Case { .. }
+        | Expr::ScalarFunction { .. } => e.to_string(),
         compound => format!("({compound})"),
     }
 }
@@ -815,6 +1145,27 @@ impl fmt::Display for Expr {
                 write!(f, "{expr} {}IN (<subquery>)", not_kw(*negated))
             }
             Expr::ScalarSubquery(_) => write!(f, "(<subquery>)"),
+            Expr::Case {
+                when_then,
+                else_expr,
+            } => {
+                write!(f, "CASE")?;
+                for (w, t) in when_then {
+                    write!(f, " WHEN {w} THEN {t}")?;
+                }
+                if let Some(e) = else_expr {
+                    write!(f, " ELSE {e}")?;
+                }
+                write!(f, " END")
+            }
+            Expr::ScalarFunction {
+                func: ScalarFunc::Concat,
+                args,
+            } => write!(f, "{} || {}", paren(&args[0]), paren(&args[1])),
+            Expr::ScalarFunction { func, args } => {
+                let items: Vec<String> = args.iter().map(ToString::to_string).collect();
+                write!(f, "{func}({})", items.join(", "))
+            }
         }
     }
 }

@@ -4,20 +4,61 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arrow::compute::cast;
 use arrow::csv::ReaderBuilder;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
 use parquet::arrow::ProjectionMask;
 
 use super::{BatchStream, ExecutionPlan, BATCH_SIZE};
 use crate::error::{QfError, Result};
 
-/// Re-label a batch with the plan's schema (same columns, canonical field names/nullability).
+/// Re-label a batch with the plan's schema (same columns, canonical field names and
+/// nullability), casting columns a file stores with a narrower type (e.g. Int32 -> Int64).
 fn with_schema(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    Ok(RecordBatch::try_new(
-        schema.clone(),
-        batch.columns().to_vec(),
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(c, f)| {
+            if c.data_type() == f.data_type() {
+                Ok(c.clone())
+            } else {
+                Ok(cast(c, f.data_type())?)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(schema.clone(), columns)?)
+}
+
+/// Ask the Parquet reader to decode string columns as plain Utf8 (instead of Utf8View),
+/// which avoids a cast per batch.
+fn parquet_reader_metadata(file: &File) -> Result<ArrowReaderMetadata> {
+    let metadata = ArrowReaderMetadata::load(file, ArrowReaderOptions::new())?;
+    let schema = metadata.schema();
+    let is_view = |t: &DataType| matches!(t, DataType::Utf8View | DataType::LargeUtf8);
+    if !schema.fields().iter().any(|f| is_view(f.data_type())) {
+        return Ok(metadata);
+    }
+    let hinted: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            let f = f.as_ref().clone();
+            if is_view(f.data_type()) {
+                f.with_data_type(DataType::Utf8)
+            } else {
+                f
+            }
+        })
+        .collect();
+    let options = ArrowReaderOptions::new().with_schema(Arc::new(Schema::new(hinted)));
+    Ok(ArrowReaderMetadata::try_new(
+        metadata.metadata().clone(),
+        options,
     )?)
 }
 
@@ -35,7 +76,7 @@ fn projection_names(file_schema: &SchemaRef, projection: &Option<Vec<usize>>) ->
 }
 
 /// Scan of in-memory batches.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MemoryExec {
     table: String,
     batches: Vec<RecordBatch>,
@@ -72,6 +113,13 @@ impl ExecutionPlan for MemoryExec {
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![]
     }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        super::take_children::<0>(children)?;
+        Ok(Arc::new(self.clone()))
+    }
     fn details(&self) -> String {
         format!(
             "table={}, batches={}{}",
@@ -95,7 +143,7 @@ impl ExecutionPlan for MemoryExec {
 }
 
 /// Streaming CSV scan.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CsvExec {
     path: PathBuf,
     has_header: bool,
@@ -135,6 +183,13 @@ impl ExecutionPlan for CsvExec {
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![]
     }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        super::take_children::<0>(children)?;
+        Ok(Arc::new(self.clone()))
+    }
     fn details(&self) -> String {
         format!(
             "file={}{}",
@@ -159,7 +214,7 @@ impl ExecutionPlan for CsvExec {
 }
 
 /// Streaming Parquet scan with column projection.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParquetExec {
     path: PathBuf,
     source_schema: SchemaRef,
@@ -193,6 +248,13 @@ impl ExecutionPlan for ParquetExec {
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![]
     }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        super::take_children::<0>(children)?;
+        Ok(Arc::new(self.clone()))
+    }
     fn details(&self) -> String {
         format!(
             "file={}{}",
@@ -203,8 +265,9 @@ impl ExecutionPlan for ParquetExec {
     fn execute(&self) -> Result<BatchStream> {
         let file = File::open(&self.path)
             .map_err(|e| QfError::Internal(format!("cannot open {}: {e}", self.path.display())))?;
-        let mut builder =
-            ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(BATCH_SIZE);
+        let metadata = parquet_reader_metadata(&file)?;
+        let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata)
+            .with_batch_size(BATCH_SIZE);
         if let Some(p) = &self.projection {
             let mask = ProjectionMask::roots(builder.parquet_schema(), p.iter().copied());
             builder = builder.with_projection(mask);

@@ -219,8 +219,8 @@ fn ambiguous_column_in_join() {
 fn unsupported_features_are_reported() {
     for sql in [
         "SELECT o_orderkey FROM orders WHERE o_orderkey IN (SELECT 1)",
-        "SELECT upper(c_name) FROM customer",
-        "WITH t AS (SELECT 1) SELECT * FROM t",
+        "SELECT soundex(c_name) FROM customer",
+        "WITH RECURSIVE t AS (SELECT 1) SELECT * FROM t",
     ] {
         assert!(plan_error(sql).starts_with("Not implemented"), "{sql}");
     }

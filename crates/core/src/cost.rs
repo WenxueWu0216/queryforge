@@ -1,4 +1,4 @@
-//! Cardinality estimation (基数估计): how many rows each plan node produces, derived from
+//! Cardinality estimation: how many rows each plan node produces, derived from
 //! table statistics with the textbook assumptions — uniform values within [min, max],
 //! independent predicates, and containment of join keys (the side with fewer distinct
 //! keys finds all of them in the other side).
@@ -63,6 +63,7 @@ fn numeric(v: &ScalarValue) -> Option<f64> {
         ScalarValue::Int64(x) => Some(*x as f64),
         ScalarValue::Float64(x) => Some(*x),
         ScalarValue::Date32(x) => Some(*x as f64),
+        ScalarValue::Decimal128(v, _, s) => Some(*v as f64 / 10f64.powi(*s as i32)),
         _ => None,
     }
 }

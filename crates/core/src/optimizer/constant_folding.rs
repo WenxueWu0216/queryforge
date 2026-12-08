@@ -1,4 +1,4 @@
-//! Constant folding (常量折叠) and boolean simplification.
+//! Constant folding and boolean simplification.
 //!
 //! Sub-expressions without column references are evaluated once at planning time using
 //! the same physical expression code that runs at execution time, so the folded value is
@@ -11,7 +11,7 @@ use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 use super::{OptimizerContext, OptimizerRule};
 use crate::error::Result;
-use crate::expr::{Expr, Operator, ScalarValue};
+use crate::expr::{binary, conjunction, split_conjunction, Expr, Operator, ScalarValue};
 use crate::logical_plan::LogicalPlan;
 use crate::physical_expr::{create_physical_expr, ColumnarValue};
 use crate::schema::QfSchema;
@@ -194,11 +194,11 @@ fn simplify_boolean(e: Expr) -> Expr {
             } else if is_bool(&right, false) {
                 *left
             } else {
-                Expr::BinaryExpr {
+                factor_or(Expr::BinaryExpr {
                     left,
                     op: Operator::Or,
                     right,
-                }
+                })
             }
         }
         Expr::Not(inner) => match *inner {
@@ -208,6 +208,59 @@ fn simplify_boolean(e: Expr) -> Expr {
         },
         other => other,
     }
+}
+
+fn split_disjunction(e: &Expr, out: &mut Vec<Expr>) {
+    match e {
+        Expr::BinaryExpr {
+            left,
+            op: Operator::Or,
+            right,
+        } => {
+            split_disjunction(left, out);
+            split_disjunction(right, out);
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+/// Pull conjuncts shared by every branch out of a disjunction:
+/// `(a AND b) OR (a AND c)  ->  a AND (b OR c)`.
+/// TPC-H Q19 repeats its join key in each branch; once factored out, the join can be a
+/// hash join instead of a nested loop over the cross product.
+fn factor_or(e: Expr) -> Expr {
+    let mut branches = Vec::new();
+    split_disjunction(&e, &mut branches);
+    let conjuncts: Vec<Vec<Expr>> = branches
+        .iter()
+        .map(|b| split_conjunction(b).into_iter().cloned().collect())
+        .collect();
+    let common: Vec<Expr> = conjuncts[0]
+        .iter()
+        .filter(|c| conjuncts[1..].iter().all(|other| other.contains(c)))
+        .fold(Vec::new(), |mut acc, c| {
+            if !acc.contains(c) {
+                acc.push(c.clone());
+            }
+            acc
+        });
+    if common.is_empty() {
+        return e;
+    }
+    let mut rest = Vec::new();
+    for branch in conjuncts {
+        let remaining: Vec<Expr> = branch.into_iter().filter(|c| !common.contains(c)).collect();
+        match conjunction(remaining) {
+            Some(r) => rest.push(r),
+            // One branch is just the common part: the whole disjunction reduces to it.
+            None => return conjunction(common).expect("non-empty"),
+        }
+    }
+    let disjunction = rest
+        .into_iter()
+        .reduce(|a, b| binary(a, Operator::Or, b))
+        .expect("at least two branches");
+    conjunction(common.into_iter().chain([disjunction])).expect("non-empty")
 }
 
 #[cfg(test)]
@@ -223,6 +276,27 @@ mod tests {
             "
 Projection: orders.o_orderkey, 7 AS seven
   Filter: orders.o_totalprice > 1000
+    TableScan: orders",
+        );
+    }
+
+    #[test]
+    fn factors_common_conjuncts_out_of_or() {
+        assert_rule(
+            &ConstantFolding,
+            "SELECT o_orderkey FROM orders WHERE (o_custkey = 1 AND o_totalprice > 5) \
+             OR (o_custkey = 1 AND o_orderstatus = 'F')",
+            "
+Projection: orders.o_orderkey
+  Filter: (orders.o_custkey = 1) AND ((orders.o_totalprice > 5) OR (orders.o_orderstatus = 'F'))
+    TableScan: orders",
+        );
+        assert_rule(
+            &ConstantFolding,
+            "SELECT o_orderkey FROM orders WHERE o_custkey = 1 OR (o_custkey = 1 AND o_totalprice > 5)",
+            "
+Projection: orders.o_orderkey
+  Filter: orders.o_custkey = 1
     TableScan: orders",
         );
     }

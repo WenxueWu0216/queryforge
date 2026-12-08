@@ -12,6 +12,17 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::error::{QfError, Result};
 use crate::statistics::{compute_statistics, TableStatistics};
+use crate::types::canonical_type;
+
+/// The schema the engine sees for a file: same columns, canonical types.
+fn canonical_schema(schema: &Schema) -> SchemaRef {
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|f| Field::new(f.name(), canonical_type(f.data_type()), f.is_nullable()))
+        .collect();
+    Arc::new(Schema::new(fields))
+}
 
 /// Where a table's rows live.
 #[derive(Debug, Clone)]
@@ -131,7 +142,7 @@ impl MemoryCatalog {
                 let file = File::open(&path)?;
                 let format = Format::default().with_header(has_header);
                 let (inferred, _) = format.infer_schema(file, Some(1000))?;
-                Arc::new(inferred)
+                canonical_schema(&inferred)
             }
         };
         self.register(TableEntry {
@@ -151,7 +162,7 @@ impl MemoryCatalog {
     pub fn register_parquet(&mut self, name: &str, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref().to_path_buf();
         let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(&path)?)?;
-        let schema = builder.schema().clone();
+        let schema = canonical_schema(builder.schema());
         self.register(TableEntry {
             name: name.to_string(),
             schema,

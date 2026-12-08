@@ -1,4 +1,4 @@
-//! Projection pushdown / column pruning (投影下推): each node asks its children only for the
+//! Projection pushdown / column pruning: each node asks its children only for the
 //! columns it actually uses, so scans read fewer columns (a big win for columnar formats
 //! like Parquet) and joins/sorts move narrower batches.
 

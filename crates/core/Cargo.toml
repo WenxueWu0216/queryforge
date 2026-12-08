@@ -13,3 +13,8 @@ hashbrown.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "tpch"
+harness = false

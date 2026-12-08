@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
 
 env:
@@ -18,9 +18,17 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: TPC-H SF0.01 data and DuckDB reference answers
+        run: |
+          pip install duckdb==2.0.1
+          python scripts/tpch_reference.py generate 0.01 data/tpch/sf0.01
+          python scripts/tpch_reference.py answers data/tpch/sf0.01 data/tpch/answers-sf0.01
       - name: Test
         run: cargo test --workspace

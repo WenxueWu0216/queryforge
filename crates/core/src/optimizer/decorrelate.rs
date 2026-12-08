@@ -1,4 +1,4 @@
-//! Subquery decorrelation (子查询去关联): rewrite subqueries in WHERE/HAVING into joins.
+//! Subquery decorrelation: rewrite subqueries in WHERE/HAVING into joins.
 //!
 //! - `EXISTS (... WHERE inner = outer ...)`   -> LeftSemi join on the correlated predicates
 //! - `NOT EXISTS (...)`                       -> LeftAnti join
@@ -47,8 +47,35 @@ fn decorrelate_plan(plan: &LogicalPlan, counter: &Cell<usize>) -> Result<Logical
         LogicalPlan::Filter { input, predicate } if predicate.contains_subquery() => {
             rewrite_filter(input, predicate, counter)
         }
+        LogicalPlan::Projection { input, exprs, .. }
+            if exprs.iter().any(Expr::contains_subquery) =>
+        {
+            rewrite_projection(input, exprs, counter)
+        }
         _ => Ok(node),
     })
+}
+
+/// Scalar subqueries in a SELECT list become left joins below the projection; the
+/// projected column keeps the name it had before the rewrite.
+fn rewrite_projection(
+    input: &LogicalPlan,
+    exprs: &[Expr],
+    counter: &Cell<usize>,
+) -> Result<LogicalPlan> {
+    let mut plan = input.clone();
+    let mut out = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        if !e.contains_subquery() {
+            out.push(e.clone());
+            continue;
+        }
+        let name = e.output_name();
+        let (p, rewritten) = rewrite_scalar_subqueries(plan, e.unalias(), counter)?;
+        plan = p;
+        out.push(rewritten.alias(&name));
+    }
+    LogicalPlan::projection(plan, out)
 }
 
 /// Turn the subquery conjuncts of a filter into joins below the remaining filter.

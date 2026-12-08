@@ -1,4 +1,4 @@
-//! Predicate pushdown (谓词下推): move filters as close to the scans as possible, so that
+//! Predicate pushdown: move filters as close to the scans as possible, so that
 //! fewer rows flow through the rest of the plan.
 //!
 //! - Through Projection / SubqueryAlias / Sort: rewrite column references and keep going.

@@ -1,5 +1,7 @@
 //! Physical planner: maps each logical operator to an executable operator.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::compute::SortOptions;
@@ -12,6 +14,7 @@ use crate::expr::{split_conjunction, Expr, Operator};
 use crate::logical_plan::{JoinType, LogicalPlan};
 use crate::physical_expr::{cast_if_needed, comparison_type, create_physical_expr, PhysicalExpr};
 use crate::physical_plan::aggregate::{AggregateExpr, HashAggregateExec};
+use crate::physical_plan::analyze::plan_address;
 use crate::physical_plan::filter::FilterExec;
 use crate::physical_plan::hash_join::{HashJoinExec, HashJoinType};
 use crate::physical_plan::limit::LimitExec;
@@ -71,14 +74,48 @@ struct HashJoinPlan<'p> {
 /// Turns logical plans into physical plans.
 pub struct PhysicalPlanner<'a> {
     catalog: &'a dyn Catalog,
+    /// When set, the estimated row count of each logical node is recorded for the
+    /// operator that implements it (keyed by operator address), for EXPLAIN ANALYZE.
+    estimates: Option<RefCell<HashMap<usize, f64>>>,
 }
 
 impl<'a> PhysicalPlanner<'a> {
     pub fn new(catalog: &'a dyn Catalog) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            estimates: None,
+        }
+    }
+
+    /// A planner that also records row estimates (see `take_estimates`).
+    pub fn with_estimates(catalog: &'a dyn Catalog) -> Self {
+        Self {
+            catalog,
+            estimates: Some(RefCell::new(HashMap::new())),
+        }
+    }
+
+    /// Row estimates recorded so far, keyed by `analyze::plan_address`.
+    pub fn take_estimates(&self) -> HashMap<usize, f64> {
+        self.estimates
+            .as_ref()
+            .map(|e| e.take())
+            .unwrap_or_default()
     }
 
     pub fn create_physical_plan(&self, plan: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>> {
+        let physical = self.plan_node(plan)?;
+        if let Some(estimates) = &self.estimates {
+            if let Ok(est) = CardinalityEstimator::new(self.catalog).estimate(plan) {
+                estimates
+                    .borrow_mut()
+                    .insert(plan_address(&physical), est.rows);
+            }
+        }
+        Ok(physical)
+    }
+
+    fn plan_node(&self, plan: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>> {
         match plan {
             LogicalPlan::TableScan {
                 table_name,
@@ -117,6 +154,13 @@ impl<'a> PhysicalPlanner<'a> {
                         out_schema,
                     )),
                 };
+                if let Some(estimates) = &self.estimates {
+                    if let Ok(stats) = self.catalog.statistics(table_name) {
+                        estimates
+                            .borrow_mut()
+                            .insert(plan_address(&scan), stats.row_count as f64);
+                    }
+                }
                 // Filters pushed into the scan are still evaluated exactly, right above it.
                 match conjunction(filters.iter().cloned()) {
                     Some(pred) => {

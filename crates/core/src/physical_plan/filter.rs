@@ -8,7 +8,7 @@ use super::{BatchStream, ExecutionPlan};
 use crate::error::Result;
 use crate::physical_expr::PhysicalExpr;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FilterExec {
     input: Arc<dyn ExecutionPlan>,
     predicate: PhysicalExpr,
@@ -29,6 +29,16 @@ impl ExecutionPlan for FilterExec {
     }
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![self.input.clone()]
+    }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = super::take_children(children)?;
+        Ok(Arc::new(Self {
+            input,
+            ..self.clone()
+        }))
     }
     fn details(&self) -> String {
         format!("predicate={}", self.predicate)

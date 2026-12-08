@@ -71,7 +71,7 @@ fn into_chunks(batch: RecordBatch) -> BatchStream {
 }
 
 /// Buffers the whole input, then sorts it once.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SortExec {
     input: Arc<dyn ExecutionPlan>,
     keys: Vec<PhysicalSortExpr>,
@@ -93,6 +93,16 @@ impl ExecutionPlan for SortExec {
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![self.input.clone()]
     }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = super::take_children(children)?;
+        Ok(Arc::new(Self {
+            input,
+            ..self.clone()
+        }))
+    }
     fn details(&self) -> String {
         format!("[{}]", keys_display(&self.keys))
     }
@@ -105,7 +115,7 @@ impl ExecutionPlan for SortExec {
 }
 
 /// Keeps only the best `k` rows seen so far: memory is O(k + batch size), not O(input).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TopKExec {
     input: Arc<dyn ExecutionPlan>,
     keys: Vec<PhysicalSortExpr>,
@@ -127,6 +137,16 @@ impl ExecutionPlan for TopKExec {
     }
     fn children(&self) -> Vec<Arc<dyn ExecutionPlan>> {
         vec![self.input.clone()]
+    }
+    fn with_new_children(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = super::take_children(children)?;
+        Ok(Arc::new(Self {
+            input,
+            ..self.clone()
+        }))
     }
     fn details(&self) -> String {
         format!("k={}, [{}]", self.k, keys_display(&self.keys))
