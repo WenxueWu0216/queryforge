@@ -21,6 +21,14 @@ pub enum QfError {
     #[error("{0}")]
     Storage(#[from] queryforge_storage::StorageError),
 
+    /// A transaction could not commit because of a concurrent write; it was rolled back.
+    #[error("{0}")]
+    Conflict(String),
+
+    /// BEGIN / COMMIT / ROLLBACK used out of order.
+    #[error("Transaction error: {0}")]
+    Transaction(String),
+
     /// File system / IO error.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
