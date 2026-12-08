@@ -7,6 +7,7 @@ use std::time::Instant;
 use arrow::util::pretty::pretty_format_batches;
 use queryforge_core::catalog::{demo_catalog, MemoryCatalog};
 use queryforge_core::sql::parse_sql;
+use queryforge_core::tpch::load_into_memory;
 use queryforge_core::{Result, SessionContext};
 
 const USAGE: &str = "\
@@ -14,6 +15,8 @@ usage: qf [OPTIONS] \"<SQL>\"
 
 options:
   --data <DIR>   register every .csv/.parquet file in DIR as a table (default: data/sample)
+  --mem          decode the tables once and serve them from memory
+  -f <FILE>      read the SQL from FILE
   --explain      print the logical, optimized and physical plans instead of running
                  the query (also: prefix the query with EXPLAIN or EXPLAIN VERBOSE)
   --no-optimize  run the plan exactly as the binder produced it
@@ -23,6 +26,7 @@ options:
 #[derive(Default)]
 struct Args {
     data: Option<PathBuf>,
+    mem: bool,
     explain: bool,
     no_optimize: bool,
     logical: bool,
@@ -37,6 +41,13 @@ fn parse_args() -> std::result::Result<Args, String> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--data" => args.data = Some(it.next().ok_or("--data needs a directory")?.into()),
+            "--mem" => args.mem = true,
+            "-f" | "--file" => {
+                let path = it.next().ok_or("-f needs a file")?;
+                let sql = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("cannot read {path}: {e}"))?;
+                sql_parts.push(sql.trim().trim_end_matches(';').to_string());
+            }
             "--explain" => args.explain = true,
             "--no-optimize" => args.no_optimize = true,
             "--logical" => args.logical = true,
@@ -53,7 +64,7 @@ fn parse_args() -> std::result::Result<Args, String> {
     Ok(args)
 }
 
-fn build_context(data: Option<PathBuf>) -> Result<SessionContext> {
+fn build_context(data: Option<PathBuf>, mem: bool) -> Result<SessionContext> {
     let dir = data.or_else(|| {
         let default = PathBuf::from("data/sample");
         default.is_dir().then_some(default)
@@ -61,7 +72,12 @@ fn build_context(data: Option<PathBuf>) -> Result<SessionContext> {
     let catalog = match dir {
         Some(dir) => {
             let mut catalog = MemoryCatalog::new();
-            catalog.register_dir(&dir)?;
+            let names = catalog.register_dir(&dir)?;
+            if mem {
+                for name in names {
+                    load_into_memory(&mut catalog, &name)?;
+                }
+            }
             catalog
         }
         None => demo_catalog(),
@@ -74,7 +90,7 @@ fn run(args: Args) -> Result<()> {
         println!("{:#?}", parse_sql(&args.sql)?);
         return Ok(());
     }
-    let mut ctx = build_context(args.data)?;
+    let mut ctx = build_context(args.data, args.mem)?;
     ctx.set_optimizer_enabled(!args.no_optimize);
     let is_explain = args
         .sql
