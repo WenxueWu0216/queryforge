@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use queryforge_storage::{Db, Options, Snapshot, Value};
+use queryforge_storage::{Db, Options, Snapshot, Transaction, Value};
 
 use crate::catalog::{TableEntry, TableSource};
 use crate::error::{QfError, Result};
@@ -80,6 +80,15 @@ pub trait ReadView: Send + Sync {
 }
 
 pub type KvIter = Box<dyn Iterator<Item = queryforge_storage::Result<(Vec<u8>, Vec<u8>)>> + Send>;
+
+/// Reads through a transaction: its snapshot overlaid with its own uncommitted writes.
+pub struct TxnView(pub Arc<Mutex<Transaction>>);
+
+impl ReadView for TxnView {
+    fn scan(&self, start: &[u8], end: &[u8]) -> KvIter {
+        Box::new(self.0.lock().unwrap().scan(start, Some(end)))
+    }
+}
 
 impl ReadView for Snapshot {
     fn scan(&self, start: &[u8], end: &[u8]) -> KvIter {

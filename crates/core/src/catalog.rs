@@ -75,7 +75,7 @@ pub trait Catalog: Send + Sync {
 }
 
 /// A catalog backed by an in-memory hash map. Names are stored lowercase.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct MemoryCatalog {
     tables: HashMap<String, Arc<TableEntry>>,
     /// Stored tables, looked up before the registered ones.

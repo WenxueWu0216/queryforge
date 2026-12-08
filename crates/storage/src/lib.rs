@@ -16,9 +16,11 @@ pub mod manifest;
 pub mod memtable;
 pub mod merge;
 pub mod sstable;
+pub mod txn;
 pub mod types;
 pub mod wal;
 
 pub use db::{Db, DbStats, Options, Snapshot};
 pub use error::{Result, StorageError};
+pub use txn::Transaction;
 pub use types::{Entry, Timestamp, Value};

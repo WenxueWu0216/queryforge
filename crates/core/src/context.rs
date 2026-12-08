@@ -9,11 +9,14 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use sqlparser::ast::Statement;
 
-use queryforge_storage::{Options, Value};
+use std::sync::Mutex;
+
+use queryforge_storage::{Options, StorageError, Transaction, Value};
 
 use crate::catalog::{Catalog, MemoryCatalog};
 use crate::cost::{display_with_estimates, CardinalityEstimator};
-use crate::database::{Database, ReadView};
+use crate::database::{Database, ReadView, TxnView};
+use crate::error::QfError;
 use crate::error::Result;
 use crate::logical_plan::LogicalPlan;
 use crate::optimizer::{Optimizer, OptimizerContext};
@@ -30,6 +33,10 @@ pub struct SessionContext {
     optimizer: Optimizer,
     /// When false, logical plans are executed exactly as the binder produced them.
     disable_optimizer: bool,
+    /// Transaction opened with BEGIN, if any.
+    explicit_txn: Mutex<Option<Arc<Mutex<Transaction>>>>,
+    /// Transaction of the statement being executed (explicit, or implicit for one statement).
+    current_txn: Mutex<Option<Arc<Mutex<Transaction>>>>,
 }
 
 impl SessionContext {
@@ -68,26 +75,149 @@ impl SessionContext {
         self.catalog.database()
     }
 
-    /// The view queries read stored tables through: a snapshot of the latest commit.
+    /// Another session on the same tables and database, with its own transaction state
+    /// (for concurrent use from another thread).
+    pub fn new_session(&self) -> SessionContext {
+        SessionContext {
+            catalog: self.catalog.clone(),
+            disable_optimizer: self.disable_optimizer,
+            ..Self::default()
+        }
+    }
+
+    /// True between BEGIN and COMMIT / ROLLBACK.
+    pub fn in_transaction(&self) -> bool {
+        self.explicit_txn.lock().unwrap().is_some()
+    }
+
+    /// The view queries read stored tables through: the current transaction (its snapshot
+    /// plus its own writes), or a snapshot of the latest commit.
     pub(crate) fn read_view(&self) -> Option<Arc<dyn ReadView>> {
+        if let Some(txn) = self.current_txn.lock().unwrap().clone() {
+            return Some(Arc::new(TxnView(txn)));
+        }
         self.database()
             .map(|db| Arc::new(db.kv().snapshot()) as Arc<dyn ReadView>)
     }
 
-    /// Commit a batch of writes produced by one statement.
+    /// Add the writes of one statement to the current transaction.
     pub(crate) fn apply_writes(&self, ops: Vec<(Vec<u8>, Value)>, tables: &[&str]) -> Result<()> {
         let db = self
             .database()
-            .ok_or_else(|| crate::QfError::Internal("no database".into()))?;
-        db.kv().write(ops)?;
+            .ok_or_else(|| QfError::Internal("no database".into()))?;
+        match self.current_txn.lock().unwrap().clone() {
+            Some(txn) => txn.lock().unwrap().write_batch(ops),
+            None => {
+                db.kv().write(ops)?;
+            }
+        }
         for t in tables {
             db.invalidate_statistics(t);
         }
         Ok(())
     }
 
-    pub(crate) fn ensure_no_transaction(&self, _what: &str) -> Result<()> {
+    pub(crate) fn ensure_no_transaction(&self, what: &str) -> Result<()> {
+        if self.in_transaction() {
+            return Err(QfError::Transaction(format!(
+                "{what} is not allowed inside a transaction"
+            )));
+        }
         Ok(())
+    }
+
+    fn begin(&self) -> Result<Vec<RecordBatch>> {
+        let db = self
+            .database()
+            .ok_or_else(|| QfError::Transaction("BEGIN needs a database".into()))?;
+        let mut explicit = self.explicit_txn.lock().unwrap();
+        if explicit.is_some() {
+            return Err(QfError::Transaction(
+                "a transaction is already in progress".into(),
+            ));
+        }
+        *explicit = Some(Arc::new(Mutex::new(db.kv().begin())));
+        Ok(vec![])
+    }
+
+    fn commit(&self) -> Result<Vec<RecordBatch>> {
+        let txn = self
+            .explicit_txn
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| QfError::Transaction("COMMIT without BEGIN".into()))?;
+        self.commit_txn(txn)?;
+        Ok(vec![])
+    }
+
+    fn rollback(&self) -> Result<Vec<RecordBatch>> {
+        self.explicit_txn
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| QfError::Transaction("ROLLBACK without BEGIN".into()))?;
+        Ok(vec![])
+    }
+
+    fn commit_txn(&self, txn: Arc<Mutex<Transaction>>) -> Result<()> {
+        let txn = Arc::try_unwrap(txn)
+            .map_err(|_| QfError::Internal("transaction still in use".into()))?
+            .into_inner()
+            .unwrap();
+        match txn.commit() {
+            Ok(_) => Ok(()),
+            Err(StorageError::WriteConflict { key }) => Err(QfError::Conflict(format!(
+                "could not commit: {} was changed by another transaction that committed after \
+                 this one started (first committer wins); this transaction was rolled back, retry it",
+                self.describe_key(&key)
+            ))),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// `table t, row 42` for a row key (printed by the storage layer as hex).
+    fn describe_key(&self, key: &str) -> String {
+        let bytes: Option<Vec<u8>> = (0..key.len())
+            .step_by(2)
+            .map(|i| {
+                key.get(i..i + 2)
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+            })
+            .collect();
+        if let (Some(b), Some(db)) = (bytes, self.database()) {
+            if b.len() == 13 && b[0] == b'r' {
+                let id = u32::from_be_bytes(b[1..5].try_into().unwrap());
+                let row = u64::from_be_bytes(b[5..13].try_into().unwrap());
+                let table = db
+                    .table_names()
+                    .into_iter()
+                    .find(|n| db.storage_table(n).is_ok_and(|t| t.id == id))
+                    .unwrap_or_else(|| format!("#{id}"));
+                return format!("row {row} of table {table}");
+            }
+        }
+        format!("key {key}")
+    }
+
+    /// Run a statement inside the open transaction, or in its own transaction.
+    fn execute_in_transaction(&self, statement: Statement) -> Result<Vec<RecordBatch>> {
+        let Some(db) = self.database() else {
+            return self.execute_statement(statement);
+        };
+        let explicit = self.explicit_txn.lock().unwrap().clone();
+        let (txn, implicit) = match explicit {
+            Some(t) => (t, false),
+            None => (Arc::new(Mutex::new(db.kv().begin())), true),
+        };
+        *self.current_txn.lock().unwrap() = Some(txn.clone());
+        let result = self.execute_statement(statement);
+        *self.current_txn.lock().unwrap() = None;
+        let batches = result?;
+        if implicit {
+            self.commit_txn(txn)?;
+        }
+        Ok(batches)
     }
 
     /// Plan, optimize and run a query statement against `catalog`.
@@ -186,6 +316,20 @@ impl SessionContext {
 
     /// Run one parsed statement.
     pub fn execute(&self, statement: Statement) -> Result<Vec<RecordBatch>> {
+        match statement {
+            Statement::StartTransaction { .. } => self.begin(),
+            Statement::Commit { .. } => self.commit(),
+            Statement::Rollback {
+                savepoint: None, ..
+            } => self.rollback(),
+            Statement::Rollback { .. } => {
+                Err(QfError::NotImplemented("ROLLBACK TO SAVEPOINT".into()))
+            }
+            other => self.execute_in_transaction(other),
+        }
+    }
+
+    fn execute_statement(&self, statement: Statement) -> Result<Vec<RecordBatch>> {
         match statement {
             Statement::Explain {
                 statement,

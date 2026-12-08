@@ -21,6 +21,7 @@ SQL ──parse──> AST ──bind──> LogicalPlan ──plan──> Execu
 | 5 | Column statistics (HyperLogLog NDV), cardinality estimation, DP join reordering, build-side selection | done |
 | 6 | DECIMAL, DATE/INTERVAL, CASE, string functions, CTEs; all 22 TPC-H queries verified against DuckDB; EXPLAIN ANALYZE | done |
 | 7 | LSM-tree storage engine (WAL, SSTables, bloom filters, leveled compaction), CREATE/DROP TABLE, INSERT/UPDATE/DELETE, crash recovery | done |
+| 8 | BEGIN/COMMIT/ROLLBACK with snapshot isolation (MVCC), write-write conflict detection, version GC | done |
 
 ## TPC-H
 
@@ -45,6 +46,20 @@ WAL is replayed, so every acknowledged write comes back after a crash. Measureme
 qf --db mydb "CREATE TABLE t (id BIGINT NOT NULL, name VARCHAR, price DECIMAL(10,2))"
 qf --db mydb "INSERT INTO t VALUES (1, 'a', 9.99), (2, 'b', 5); UPDATE t SET price = price * 2 WHERE id = 2"
 qf --db mydb "SELECT * FROM t"
+```
+
+## Transactions
+
+Every row version carries the commit timestamp of the transaction that wrote it. A
+transaction reads the snapshot at its start timestamp and buffers its writes; readers never
+lock. At COMMIT the engine checks, under a short commit lock, whether any key it wrote has a
+version newer than its snapshot; if so it aborts with a clear error (first committer wins),
+otherwise its writes go to the WAL as one record. Statements outside BEGIN/COMMIT run as
+single-statement transactions. Compaction drops versions older than the oldest open
+snapshot. Measurements: [benchmarks/transactions/results.md](benchmarks/transactions/results.md).
+
+```
+qf --db mydb "BEGIN; UPDATE acct SET bal = bal - 10 WHERE id = 1; UPDATE acct SET bal = bal + 10 WHERE id = 2; COMMIT"
 ```
 
 ## Layout
@@ -81,6 +96,7 @@ crates/
       memtable.rs         skip-list memtable of versioned entries
       sstable.rs          immutable sorted files: checksummed blocks, index, bloom filter
       merge.rs            k-way merge, snapshot visibility, garbage collection of old versions
+      txn.rs              snapshot-isolation transactions, write-write conflict check
       manifest.rs         atomically replaced list of live files per level
       db.rs               write path, flush, leveled compaction, recovery
       failpoint.rs        crash points for fault-injection tests
