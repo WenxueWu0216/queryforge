@@ -1202,7 +1202,7 @@ mod tests {
         let int_plus_float = binary(col(None, "a"), Operator::Plus, col(None, "b"));
         assert_eq!(int_plus_float.data_type(&s).unwrap(), DataType::Float64);
         let int_div_int = binary(col(None, "a"), Operator::Divide, col(None, "a"));
-        assert_eq!(int_div_int.data_type(&s).unwrap(), DataType::Float64);
+        assert_eq!(int_div_int.data_type(&s).unwrap(), DataType::Int64);
     }
 
     #[test]
